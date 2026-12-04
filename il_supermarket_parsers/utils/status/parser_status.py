@@ -15,6 +15,8 @@ import uuid
 from datetime import datetime
 from typing import Dict, List, Optional, Set, Tuple
 
+from pydantic import BaseModel
+
 from il_supermarket_scarper.utils.databases.base import AbstractDataBase
 
 from ..loading_utils import DumpFile
@@ -38,6 +40,19 @@ _RegistryRow = Tuple[Optional[str], Set[str]]
 
 def _now() -> datetime:
     return datetime.now()
+
+
+# Output fields left out of a record when they have nothing to say.
+_OUTPUT_FIELDS = ("outputs", "successful_outputs", "failed_outputs")
+
+
+def _document(record: BaseModel) -> dict:
+    """The record as a status document, without empty output fields."""
+    document = record.dict()
+    for field in _OUTPUT_FIELDS:
+        if not document.get(field, True):
+            del document[field]
+    return document
 
 
 def dump_file_sha256(dump_file: DumpFile) -> Optional[str]:
@@ -149,7 +164,7 @@ class ParserStatus:
             failed_outputs=failed_outputs,
             **self._dumpfile_to_event_fields(dump_file),
         )
-        self.database.insert_document(self.PARSED_FILES, row.dict())
+        self.database.insert_document(self.PARSED_FILES, _document(row))
         self._registry().setdefault(dump_file.file_name, []).append(
             (content_sha256, set(failed_outputs or []))
         )
@@ -231,7 +246,7 @@ class ParserStatus:
             task_id=self.task_id,
             outputs=outputs,
         )
-        self.database.insert_document("global_status", event.dict())
+        self.database.insert_document("global_status", _document(event))
 
     def register_skipped_file(
         self, dump_file: DumpFile, content_sha256: Optional[str] = None
@@ -242,7 +257,7 @@ class ParserStatus:
             task_id=self.task_id,
             **self._dumpfile_to_event_fields(dump_file),
         )
-        self.database.insert_document("events", event.dict())
+        self.database.insert_document("events", _document(event))
         self._record_parsed_file(dump_file, None, content_sha256)
 
         fields = self._dumpfile_to_execution_log_fields(dump_file)
@@ -256,7 +271,7 @@ class ParserStatus:
             task_id=self.task_id,
             **self._dumpfile_to_event_fields(dump_file),
         )
-        self.database.insert_document("events", event.dict())
+        self.database.insert_document("events", _document(event))
 
     def register_processed_file(
         self,
@@ -279,7 +294,7 @@ class ParserStatus:
             failed_outputs=failed_outputs or None,
             **self._dumpfile_to_event_fields(dump_file),
         )
-        self.database.insert_document("events", event.dict())
+        self.database.insert_document("events", _document(event))
         self._record_parsed_file(
             dump_file, row_count, content_sha256, sorted(failed_outputs or []) or None
         )
@@ -308,7 +323,7 @@ class ParserStatus:
             failed_outputs=failed_outputs,
             **self._dumpfile_to_event_fields(dump_file),
         )
-        self.database.insert_document("events", event.dict())
+        self.database.insert_document("events", _document(event))
 
         fields = self._dumpfile_to_execution_log_fields(dump_file)
         fields.update(
@@ -340,7 +355,7 @@ class ParserStatus:
             total_files=total_files,
             task_id=self.task_id,
         )
-        self.database.insert_document("global_status", event.dict())
+        self.database.insert_document("global_status", _document(event))
         Logger.info(
             "Parser status saved: store=%s, enabled_file_types=%s "
             "files=%s, errors=%s",

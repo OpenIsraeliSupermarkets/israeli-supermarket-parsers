@@ -153,10 +153,10 @@ class TestOutputStatus(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(started["outputs"], ["csv", "queue"])
         self.assertEqual(self._outcomes(), [("processed", ["csv", "queue"], [])])
         self.assertEqual(self._count("registered"), 1)
-        self.assertEqual(
-            [row["failed_outputs"] for row in self._status()["parsed_files"]],
-            [None],
-        )
+        # Nothing failed, so no failed_outputs key is written at all.
+        self.assertNotIn("failed_outputs", self._status()["parsed_files"][0])
+        processed = [e for e in self._status()["events"] if e["status"] == "processed"]
+        self.assertNotIn("failed_outputs", processed[0])
         self.assertEqual(len(queue.rows()), 1)
         self.assertIn("1001", self._csv())
         self.assertTrue(ParserStatusOutput(**self._status()).validate_file_status())
@@ -194,7 +194,7 @@ class TestOutputStatus(unittest.IsolatedAsyncioTestCase):
         """Registry rows from before this change still skip the dump."""
         await self._run(self._csv_and(_ListQueue()))
         entry = self._status()["parsed_files"][0]
-        entry.pop("failed_outputs")
+        entry.pop("failed_outputs", None)
 
         legacy = ParserStatus(JsonDataBase("legacy", base_path=self.status_dir))
         legacy.database.insert_document(legacy.PARSED_FILES, entry)
