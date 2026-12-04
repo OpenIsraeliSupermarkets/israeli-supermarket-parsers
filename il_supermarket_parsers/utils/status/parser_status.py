@@ -24,6 +24,7 @@ from .parser_status_contract import (
     AlreadyParsedFile,
     CompletedParsingStatus,
     FailedFileStatus,
+    OutputState,
     ParsedFile,
     ProcessedFileStatus,
     SkippedFileStatus,
@@ -134,6 +135,7 @@ class ParserStatus:
         row_count: Optional[int],
         content_sha256: Optional[str],
         failed_outputs: Optional[List[str]] = None,
+        output_state: Optional[OutputState] = None,
     ) -> None:
         """Append the file to the durable parsed-file registry."""
         row = ParsedFile(
@@ -142,6 +144,7 @@ class ParserStatus:
             content_sha256=content_sha256,
             task_id=self.task_id,
             failed_outputs=failed_outputs,
+            output_state=output_state,
             **self._dumpfile_to_event_fields(dump_file),
         )
         self.database.insert_document(self.PARSED_FILES, row.dict())
@@ -207,14 +210,47 @@ class ParserStatus:
             if doc.get("file_name")
         }
 
+    # -- output state (#163) ------------------------------------------------
+
+    def recorded_output_state(self) -> Optional[OutputState]:
+        """The latest recorded state of the job's CSV, or None if there is none.
+
+        Every record is written only after its step is done (rows appended, or
+        the CSV found at start), so the latest one says how far the CSV is
+        known to be complete. It can be on the run start, a parsed file, or a
+        failed file (a failed check keeps its rows).
+        """
+        documents = (
+            self.database.list_documents("global_status")
+            + self.database.list_documents(self.PARSED_FILES)
+            + [
+                doc
+                for doc in self.database.list_documents("events")
+                if doc.get("status") == self.FAILED
+            ]
+        )
+        recorded = [doc for doc in documents if doc.get("output_state")]
+        if not recorded:
+            return None
+        latest = max(
+            recorded,
+            key=lambda doc: (
+                str(doc["system_timestamp"]),
+                doc["output_state"]["rows"],
+            ),
+        )
+        return OutputState(**latest["output_state"])
+
     def on_parsing_start(
         self,
         limit: Optional[int],
         enabled_file_types: Optional[List[str]],
         enabled_scraper: Optional[str],
         outputs: Optional[List[str]] = None,
+        output_state: Optional[OutputState] = None,
     ) -> None:
-        """Record that a parsing run has started, with its configured outputs."""
+        """Record that a parsing run has started: its outputs, and the CSV as
+        found after any cut-back."""
         event = StartedParsingStatus(
             system_timestamp=_now(),
             limit=limit,
@@ -222,6 +258,7 @@ class ParserStatus:
             files_types=enabled_file_types,
             task_id=self.task_id,
             outputs=outputs,
+            output_state=output_state,
         )
         self.database.insert_document("global_status", event.dict())
 
@@ -257,11 +294,13 @@ class ParserStatus:
         content_sha256: Optional[str] = None,
         successful_outputs: Optional[List[str]] = None,
         failed_outputs: Optional[Dict[str, str]] = None,
+        output_state: Optional[OutputState] = None,
     ) -> None:
         """Record that a file was parsed and written to its outputs.
 
         Call it after the writes. ``failed_outputs`` names the outputs whose
-        write failed; they get it next run.
+        write failed; they get it next run. ``output_state`` is the CSV right
+        after the write (#163).
         """
         event = ProcessedFileStatus(
             system_timestamp=_now(),
@@ -269,11 +308,16 @@ class ParserStatus:
             task_id=self.task_id,
             successful_outputs=successful_outputs,
             failed_outputs=failed_outputs,
+            output_state=output_state,
             **self._dumpfile_to_event_fields(dump_file),
         )
         self.database.insert_document("events", event.dict())
         self._record_parsed_file(
-            dump_file, row_count, content_sha256, list(failed_outputs or {})
+            dump_file,
+            row_count,
+            content_sha256,
+            list(failed_outputs or {}),
+            output_state,
         )
 
         fields = self._dumpfile_to_execution_log_fields(dump_file)
@@ -289,8 +333,13 @@ class ParserStatus:
         error: Exception,
         trace: str,
         failed_outputs: Optional[Dict[str, str]] = None,
+        output_state: Optional[OutputState] = None,
     ) -> None:
-        """Record that a file failed (parse, check, or every output's write)."""
+        """Record that a file failed (parse, check, or every output's write).
+
+        ``output_state`` is the CSV after the failed step: unchanged when
+        nothing was written, or with the rows a failed check kept (#163).
+        """
         event = FailedFileStatus(
             system_timestamp=_now(),
             row_count=row_count,
@@ -298,6 +347,7 @@ class ParserStatus:
             trace=trace,
             task_id=self.task_id,
             failed_outputs=failed_outputs,
+            output_state=output_state,
             **self._dumpfile_to_event_fields(dump_file),
         )
         self.database.insert_document("events", event.dict())

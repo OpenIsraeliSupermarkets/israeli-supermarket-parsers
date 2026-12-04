@@ -18,6 +18,23 @@ def _omitted_when_empty():
     return Field(None, exclude_if=lambda value: not value)
 
 
+# -- Output state (#163) --
+
+
+class OutputState(BaseModel):
+    """The job's CSV right after a recorded step (#163).
+
+    A parse job writes at most one CSV (other outputs keep no local file). The
+    parser records this only after the rows are on disk. At the next start,
+    anything past the latest recorded state came from a dump that was never
+    recorded, and is cut off.
+    """
+
+    path: str
+    rows: int = 0  # data rows, header not counted
+    size: int = 0  # bytes; 0 means the file did not exist
+
+
 # -- Global status events --
 class StartedParsingStatus(BaseModel):
     """Status event recorded when a parsing run begins."""
@@ -29,6 +46,8 @@ class StartedParsingStatus(BaseModel):
     files_types: str
     task_id: str
     outputs: Optional[List[str]] = _omitted_when_empty()  # the configured outputs
+    # The CSV as found at start, after any cut-back (#163).
+    output_state: Optional[OutputState] = _omitted_when_empty()
 
 
 class CompletedParsingStatus(BaseModel):
@@ -59,6 +78,8 @@ class ProcessedFileStatus(BaseModel):
     task_id: str
     successful_outputs: Optional[List[str]] = _omitted_when_empty()  # got the rows
     failed_outputs: Optional[Dict[str, str]] = _omitted_when_empty()  # output -> error
+    # The CSV right after this dump's write (#163).
+    output_state: Optional[OutputState] = _omitted_when_empty()
 
 
 class RegisteredFileToProcessStatus(BaseModel):
@@ -96,6 +117,8 @@ class FailedFileStatus(BaseModel):
     row_count: int = 0
     task_id: str
     failed_outputs: Optional[Dict[str, str]] = _omitted_when_empty()  # output -> error
+    # The CSV right after this dump's write (#163).
+    output_state: Optional[OutputState] = _omitted_when_empty()
 
 
 # -- Parsed-file registry --
@@ -119,6 +142,8 @@ class ParsedFile(BaseModel):
     task_id: str
     system_timestamp: datetime
     failed_outputs: Optional[List[str]] = _omitted_when_empty()  # did not get it
+    # The CSV right after this dump's write (#163).
+    output_state: Optional[OutputState] = _omitted_when_empty()
 
 
 class AlreadyParsedFile(BaseModel):

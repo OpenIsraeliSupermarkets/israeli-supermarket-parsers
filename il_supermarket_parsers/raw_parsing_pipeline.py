@@ -70,6 +70,13 @@ class RawParsingPipeline:
 
         await self.output_writer.initialize()
 
+        # A previous run may have stopped mid-dump: rows appended to the CSV
+        # but the dump never recorded. Cut the CSV back to what the status
+        # records; that dump is not recorded as parsed, so it is parsed again.
+        await self.output_writer.restore_output(
+            self.parser_status.recorded_output_state()
+        )
+
         Logger.info("Starting streaming file processing")
 
         files_to_process: List[str] = []
@@ -79,6 +86,7 @@ class RawParsingPipeline:
             enabled_file_types=enabled_file_types,
             enabled_scraper=enabled_scraper,
             outputs=[writer.OUTPUT_NAME for writer in self.output_writer.writers],
+            output_state=self.output_writer.output_state(),
         )
 
         async for file in self.data_loader.load(
@@ -113,6 +121,10 @@ class RawParsingPipeline:
             except _PARSE_ERRORS as error:
                 Logger.error(f"Error processing file {file.file_name}: {error}")
                 execution_errors += 1
+                # Drop the rows buffered for this dump, so closing the writer
+                # does not write a failed dump's partial rows.
+                for writer in outputs:
+                    await writer.initialize_new_file(file)
                 self.parser_status.register_failed_file(
                     file, 0, error, traceback.format_exc()
                 )
@@ -125,7 +137,9 @@ class RawParsingPipeline:
             # 5. Check the rows against the XML (when verification is on).
             mismatch = self._verification_error(parser, file, rows)
 
-            # 6. Record the dump once, now that its writes are done.
+            # 6. Record the dump once, now that its writes are done, with the
+            #    CSV's state after them: the point a restart cuts back to.
+            output_state = self.output_writer.output_state()
             if not successful:
                 self.parser_status.register_failed_file(
                     file,
@@ -133,6 +147,7 @@ class RawParsingPipeline:
                     RuntimeError("no output took the file"),
                     "write to outputs",
                     failed_outputs=failed,
+                    output_state=output_state,
                 )
             elif mismatch:
                 self.parser_status.register_failed_file(
@@ -140,6 +155,7 @@ class RawParsingPipeline:
                     row_count,
                     mismatch,
                     f"extraction verification ({type(mismatch).__name__})",
+                    output_state=output_state,
                 )
             else:
                 self.parser_status.register_processed_file(
@@ -148,6 +164,7 @@ class RawParsingPipeline:
                     content_sha256,
                     successful_outputs=successful,
                     failed_outputs=failed,
+                    output_state=output_state,
                 )
             if failed or mismatch:
                 execution_errors += 1

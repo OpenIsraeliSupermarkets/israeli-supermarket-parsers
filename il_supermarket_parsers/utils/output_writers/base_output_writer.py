@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import List, TYPE_CHECKING
+from typing import List, Optional, TYPE_CHECKING
+
+from ..status.parser_status_contract import OutputState
 
 if TYPE_CHECKING:
     from ..types import FileCompleteMessage
@@ -81,6 +83,21 @@ class BaseOutputWriter(ABC):
     async def write_file_complete(self, _message: "FileCompleteMessage") -> None:
         """Signal that all rows for a file have been written. No-op by default."""
         return
+
+    # -- crash safety (#163) --------------------------------------------------
+    #
+    # The parser records a file only after its rows are written, together with
+    # output_state(). At the next start, restore_output() gets the latest
+    # recorded state and removes anything written after it. Writers that keep
+    # no local file (Kafka, Mongo, queue) have nothing to restore.
+
+    def output_state(self) -> Optional[OutputState]:
+        """This writer's CSV right now; None for writers with no local file."""
+        return None
+
+    async def restore_output(self, recorded: Optional[OutputState]) -> None:
+        """Cut each output back to its latest recorded state."""
+        del recorded
 
     @abstractmethod
     async def close(self) -> None:
