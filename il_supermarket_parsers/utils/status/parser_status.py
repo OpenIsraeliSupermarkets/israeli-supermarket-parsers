@@ -33,6 +33,17 @@ from .parser_status_contract import (
 )
 
 
+# Each status document's contract model, by its "status" field.
+_MODEL_BY_STATUS = {
+    "started": StartedParsingStatus,
+    "completed": CompletedParsingStatus,
+    "registered": RegisteredFileToProcessStatus,
+    "skipped": SkippedFileStatus,
+    "processed": ProcessedFileStatus,
+    "failed": FailedFileStatus,
+}
+
+
 def _now() -> datetime:
     return datetime.now()
 
@@ -212,6 +223,18 @@ class ParserStatus:
 
     # -- output state (#163) ------------------------------------------------
 
+    def _load(self, collection: str) -> list:
+        """A status collection's documents, each loaded into its contract model:
+        by its "status" field, or ParsedFile for a parsed_files row."""
+        return [
+            (
+                _MODEL_BY_STATUS[doc["status"]](**doc)
+                if "status" in doc
+                else ParsedFile(**doc)
+            )
+            for doc in self.database.list_documents(collection)
+        ]
+
     def recorded_output_state(self) -> Optional[OutputState]:
         """The latest recorded state of the job's CSV, or None if there is none.
 
@@ -220,26 +243,19 @@ class ParserStatus:
         known to be complete. It can be on the run start, a parsed file, or a
         failed file (a failed check keeps its rows).
         """
-        documents = (
-            self.database.list_documents("global_status")
-            + self.database.list_documents(self.PARSED_FILES)
-            + [
-                doc
-                for doc in self.database.list_documents("events")
-                if doc.get("status") == self.FAILED
-            ]
-        )
-        recorded = [doc for doc in documents if doc.get("output_state")]
-        if not recorded:
+        records = [
+            record
+            for collection in ("global_status", "events", self.PARSED_FILES)
+            for record in self._load(collection)
+            if getattr(record, "output_state", None)
+        ]
+        if not records:
             return None
         latest = max(
-            recorded,
-            key=lambda doc: (
-                str(doc["system_timestamp"]),
-                doc["output_state"]["rows"],
-            ),
+            records,
+            key=lambda record: (record.system_timestamp, record.output_state.rows),
         )
-        return OutputState(**latest["output_state"])
+        return latest.output_state
 
     def interrupted_dump(self) -> Optional[RegisteredFileToProcessStatus]:
         """The dump a previous run started but never finished, or None.
@@ -249,10 +265,10 @@ class ParserStatus:
         last "registered" with no result after it is the interrupted dump.
         """
         interrupted = None
-        for doc in self.database.list_documents("events"):
-            if doc.get("status") == "registered":
-                interrupted = RegisteredFileToProcessStatus(**doc)
-            elif interrupted and doc.get("file_name") == interrupted.file_name:
+        for event in self._load("events"):
+            if isinstance(event, RegisteredFileToProcessStatus):
+                interrupted = event
+            elif interrupted and event.file_name == interrupted.file_name:
                 interrupted = None
         return interrupted
 

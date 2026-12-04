@@ -235,14 +235,6 @@ class CSVOutputWriter(BaseOutputWriter):
         if not self._header_written:
             self._header_written = True
 
-    # --- crash safety (#163) -----------------------------------------------
-    #
-    # Each file's rows reach the CSV in one append, and the parser records the
-    # file afterwards with output_state(). A stop during the append (half a
-    # row) or after it but before the record leaves rows no record covers.
-    # At the next start, restore_output() cuts the CSV back to the latest
-    # recorded state; the cut file was never recorded, so it is parsed again.
-
     def output_state(self) -> OutputState:
         """This CSV's rows and size right now (0/0 when it does not exist)."""
         if not os.path.exists(self.output_path):

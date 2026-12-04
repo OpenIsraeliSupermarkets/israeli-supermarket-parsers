@@ -84,13 +84,6 @@ class BaseOutputWriter(ABC):
         """Signal that all rows for a file have been written. No-op by default."""
         return
 
-    # -- crash safety (#163) --------------------------------------------------
-    #
-    # The parser records a file only after its rows are written, together with
-    # output_state(). At the next start, restore_output() gets the latest
-    # recorded state and removes anything written after it. Writers that keep
-    # no local file (Kafka, Mongo, queue) have nothing to restore.
-
     def output_state(self) -> Optional[OutputState]:
         """This writer's CSV right now; None for writers with no local file."""
         return None

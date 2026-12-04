@@ -286,6 +286,23 @@ class TestCrashSafeOutput(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(FIRST_FILE, self._csv(paths))
         self.assertIsNone(status.interrupted_dump())
 
+    def test_skipped_dump_is_not_interrupted(self):
+        """A skipped (empty) dump has no "registered" event, and is not taken
+        for an interrupted one."""
+        status = ParserStatus(JsonDataBase("skipped", base_path=self._tmp))
+        status.database.insert_document(
+            "events",
+            {
+                "status": "skipped",
+                "system_timestamp": "2026-01-01 00:00:00",
+                "file_name": FIRST_FILE,
+                "store_folder": STORE_FOLDER,
+                "file_type": FILE_TYPE,
+                "task_id": "t",
+            },
+        )
+        self.assertIsNone(status.interrupted_dump())
+
     async def test_failed_append_is_cut_back_at_once(self):
         """Disk full mid-append: cut back in the same run, file recorded failed."""
         paths = self._workspace("stopped")
