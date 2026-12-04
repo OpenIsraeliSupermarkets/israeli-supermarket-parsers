@@ -68,6 +68,8 @@ def create_queue_pair() -> tuple:
 class QueueOutputWriter(BaseOutputWriter):
     """Output writer that enqueues parsed rows into a process-safe queue."""
 
+    OUTPUT_NAME = "queue"
+
     def __init__(self, queue):
         self._queue = queue
 

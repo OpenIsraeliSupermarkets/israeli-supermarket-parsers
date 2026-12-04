@@ -10,7 +10,16 @@ class MultiOutputWriter(BaseOutputWriter):
     """Fan-out writer that delegates every call concurrently to multiple writers."""
 
     def __init__(self, writers: List[BaseOutputWriter]):
+        # The status keys results by output name, so names must be unique.
+        names = {w.OUTPUT_NAME for w in writers}
+        if len(names) != len(writers):
+            raise ValueError("each output kind may be configured once")
         self._writers = writers
+
+    @property
+    def writers(self) -> List[BaseOutputWriter]:
+        """The outputs this writer fans out to."""
+        return list(self._writers)
 
     async def initialize(self) -> None:
         await asyncio.gather(*(w.initialize() for w in self._writers))

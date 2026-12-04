@@ -8,9 +8,14 @@ Mirrors il_supermarket_scarper.utils.scraper_status_contract.
 
 from collections import defaultdict
 from datetime import datetime
-from typing import List, Optional, Set, Union
+from typing import Dict, List, Optional, Set, Union
 
 from pydantic import BaseModel, Field
+
+
+def _omitted_when_empty():
+    """An optional field left out of the record when it is None or empty."""
+    return Field(None, exclude_if=lambda value: not value)
 
 
 # -- Global status events --
@@ -23,6 +28,7 @@ class StartedParsingStatus(BaseModel):
     scraper: str
     files_types: str
     task_id: str
+    outputs: Optional[List[str]] = _omitted_when_empty()  # the configured outputs
 
 
 class CompletedParsingStatus(BaseModel):
@@ -51,6 +57,8 @@ class ProcessedFileStatus(BaseModel):
     file_type: str
     row_count: int
     task_id: str
+    successful_outputs: Optional[List[str]] = _omitted_when_empty()  # got the rows
+    failed_outputs: Optional[Dict[str, str]] = _omitted_when_empty()  # output -> error
 
 
 class RegisteredFileToProcessStatus(BaseModel):
@@ -87,6 +95,7 @@ class FailedFileStatus(BaseModel):
     trace: str
     row_count: int = 0
     task_id: str
+    failed_outputs: Optional[Dict[str, str]] = _omitted_when_empty()  # output -> error
 
 
 # -- Parsed-file registry --
@@ -109,6 +118,7 @@ class ParsedFile(BaseModel):
     content_sha256: Optional[str] = None
     task_id: str
     system_timestamp: datetime
+    failed_outputs: Optional[List[str]] = _omitted_when_empty()  # did not get it
 
 
 class AlreadyParsedFile(BaseModel):
