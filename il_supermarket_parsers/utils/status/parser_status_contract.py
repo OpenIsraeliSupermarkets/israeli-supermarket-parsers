@@ -51,11 +51,8 @@ class ProcessedFileStatus(BaseModel):
     file_type: str
     row_count: int
     task_id: str
-    # Outputs that got the rows ("csv", "queue", ...), and the ones whose
-    # write failed with its error. None for events written before outputs
-    # were recorded.
-    outputs: Optional[List[str]] = None
-    failed_outputs: Optional[Dict[str, str]] = None
+    outputs: Optional[List[str]] = None  # outputs that got the rows
+    failed_outputs: Optional[Dict[str, str]] = None  # output -> write error
 
 
 class RegisteredFileToProcessStatus(BaseModel):
@@ -92,8 +89,7 @@ class FailedFileStatus(BaseModel):
     trace: str
     row_count: int = 0
     task_id: str
-    # When every output's write failed: each output's error.
-    failed_outputs: Optional[Dict[str, str]] = None
+    failed_outputs: Optional[Dict[str, str]] = None  # output -> write error
 
 
 # -- Parsed-file registry --
@@ -116,9 +112,7 @@ class ParsedFile(BaseModel):
     content_sha256: Optional[str] = None
     task_id: str
     system_timestamp: datetime
-    # Outputs that have the dump's rows. None (entries written before
-    # outputs were recorded, and skipped dumps) counts for every output.
-    outputs: Optional[List[str]] = None
+    outputs: Optional[List[str]] = None  # outputs that have it; None = all
 
 
 class AlreadyParsedFile(BaseModel):

@@ -81,16 +81,8 @@ class RawParsingPipeline:
             Logger.debug(f"Processing file {file.file_name}")
             content_sha256 = dump_file_sha256(file)
 
-            # 1. Which outputs still need this dump? Same name and same content
-            #    parsed before (#154) means that output already has its rows.
-            #    An output whose write failed last time is the only one left.
-            outputs = [
-                writer
-                for writer in self.output_writer.writers
-                if not self.parser_status.was_parsed(
-                    file.file_name, content_sha256, writer.OUTPUT_NAME
-                )
-            ]
+            # 1. Which outputs still need this dump?
+            outputs = self._outputs_missing(file.file_name, content_sha256)
             if not outputs:
                 Logger.info(
                     f"File {file.file_name} was already parsed with the same "
@@ -147,6 +139,23 @@ class RawParsingPipeline:
             output_path=self.output_writer.get_path(),
             total_files=len(files_to_process),
         )
+
+    def _outputs_missing(
+        self, file_name: str, content_sha256: Optional[str]
+    ) -> List[BaseOutputWriter]:
+        """The outputs that do not have this dump yet.
+
+        Same name and same content parsed into an output before (#154) means
+        that output has its rows. After a write failed on one output, only
+        that output is left.
+        """
+        return [
+            writer
+            for writer in self.output_writer.writers
+            if not self.parser_status.was_parsed(
+                file_name, content_sha256, writer.OUTPUT_NAME
+            )
+        ]
 
     async def _parse_into(
         self, parser: BaseFileConverter, file, outputs: List[BaseOutputWriter]

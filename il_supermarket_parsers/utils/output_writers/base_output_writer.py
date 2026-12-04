@@ -11,8 +11,9 @@ if TYPE_CHECKING:
 class BaseOutputWriter(ABC):
     """Abstract base class for output writers"""
 
-    # The name this output's results are recorded under in the parser status.
-    OUTPUT_NAME = "output"
+    # Key of this output in the parser status (outputs / failed_outputs).
+    # Each concrete writer sets it: "csv", "queue", "kafka", "mongo".
+    OUTPUT_NAME: str
 
     @property
     def writers(self) -> List["BaseOutputWriter"]:

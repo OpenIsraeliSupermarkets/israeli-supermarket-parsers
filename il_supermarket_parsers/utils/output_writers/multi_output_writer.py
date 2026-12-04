@@ -9,14 +9,11 @@ from ..loading_utils import DumpFile
 class MultiOutputWriter(BaseOutputWriter):
     """Fan-out writer that delegates every call concurrently to multiple writers."""
 
-    OUTPUT_NAME = "multi"
-
     def __init__(self, writers: List[BaseOutputWriter]):
-        # Each output's results are recorded under its own name, so two
-        # outputs of the same kind would share (and confuse) one record.
-        names = [w.OUTPUT_NAME for w in writers]
-        if len(set(names)) != len(names):
-            raise ValueError(f"each output kind may be configured once: {names}")
+        # The status keys results by output name, so names must be unique.
+        names = {w.OUTPUT_NAME for w in writers}
+        if len(names) != len(writers):
+            raise ValueError("each output kind may be configured once")
         self._writers = writers
 
     @property
