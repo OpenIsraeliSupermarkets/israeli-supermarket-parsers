@@ -1,7 +1,8 @@
-"""A multi-output job records which outputs got each dump (one status file).
+"""A multi-output job keeps one status file for all its outputs.
 
-Every step is recorded once per dump; only the write splits per output. The
-dump's one result lists the outputs that got its rows and those that did not.
+The configured outputs are recorded once when the job starts. Every step is
+recorded once per dump; only the write splits per output, so the dump's one
+result lists just the outputs whose write failed.
 A dump that reached one output but not the other is written only to the one
 missing it on the next run.
 """
@@ -130,11 +131,10 @@ class TestOutputStatus(unittest.IsolatedAsyncioTestCase):
         return sum(1 for e in self._status()["events"] if e["status"] == status)
 
     def _outcomes(self) -> list:
-        """(status, outputs, failed outputs) of each processed/failed event."""
+        """(status, failed outputs) of each processed/failed event."""
         return [
             (
                 event["status"],
-                event.get("outputs"),
                 sorted(event.get("failed_outputs") or {}),
             )
             for event in self._status()["events"]
@@ -143,16 +143,18 @@ class TestOutputStatus(unittest.IsolatedAsyncioTestCase):
 
     # -- tests -------------------------------------------------------------
 
-    async def test_one_result_lists_every_output(self):
+    async def test_outputs_come_from_the_job_start(self):
         """Both outputs get the rows; every step is recorded once."""
         queue = _ListQueue()
         await self._run(self._csv_and(queue))
 
-        self.assertEqual(self._outcomes(), [("processed", ["csv", "queue"], [])])
+        started = self._status()["global_status"][0]
+        self.assertEqual(started["outputs"], ["csv", "queue"])
+        self.assertEqual(self._outcomes(), [("processed", [])])
         self.assertEqual(self._count("registered"), 1)
         self.assertEqual(
-            [row["outputs"] for row in self._status()["parsed_files"]],
-            [["csv", "queue"]],
+            [row["failed_outputs"] for row in self._status()["parsed_files"]],
+            [None],
         )
         self.assertEqual(len(queue.rows()), 1)
         self.assertIn("1001", self._csv())
@@ -161,13 +163,13 @@ class TestOutputStatus(unittest.IsolatedAsyncioTestCase):
     async def test_failed_output_is_retried_alone(self):
         """The queue failed: next run writes the dump to the queue only."""
         await self._run(self._csv_and(_ListQueue(refuse_file_complete=True)))
-        self.assertEqual(self._outcomes(), [("processed", ["csv"], ["queue"])])
+        self.assertEqual(self._outcomes(), [("processed", ["queue"])])
         csv_after_first_run = self._csv()
 
         queue = _ListQueue()
         await self._run(self._csv_and(queue))
 
-        self.assertEqual(self._outcomes()[-1], ("processed", ["queue"], []))
+        self.assertEqual(self._outcomes()[-1], ("processed", []))
         self.assertEqual(len(queue.rows()), 1)
         self.assertEqual(self._csv(), csv_after_first_run)
         self.assertTrue(ParserStatusOutput(**self._status()).validate_file_status())
@@ -175,7 +177,7 @@ class TestOutputStatus(unittest.IsolatedAsyncioTestCase):
     async def test_every_output_failing_is_one_failed_event(self):
         """No output took the dump: one "failed" event naming each output."""
         await self._run(QueueOutputWriter(_ListQueue(refuse_file_complete=True)))
-        self.assertEqual(self._outcomes(), [("failed", None, ["queue"])])
+        self.assertEqual(self._outcomes(), [("failed", ["queue"])])
         self.assertEqual(self._status().get("parsed_files", []), [])
 
     async def test_done_for_every_output_is_skipped(self):
@@ -187,13 +189,14 @@ class TestOutputStatus(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(queue.rows(), [])
         self.assertEqual(len(self._status()["already_parsed"]), 1)
 
-    async def test_entry_without_outputs_counts_for_every_output(self):
-        """Registry rows from before outputs were recorded still skip the dump."""
+    async def test_entry_without_failed_outputs_counts_for_every_output(self):
+        """Registry rows from before this change still skip the dump."""
         await self._run(self._csv_and(_ListQueue()))
         entry = self._status()["parsed_files"][0]
+        entry.pop("failed_outputs")
 
         legacy = ParserStatus(JsonDataBase("legacy", base_path=self.status_dir))
-        legacy.database.insert_document(legacy.PARSED_FILES, {**entry, "outputs": None})
+        legacy.database.insert_document(legacy.PARSED_FILES, entry)
         sha = entry["content_sha256"]
         self.assertTrue(legacy.was_parsed(DUMP, sha, "csv"))
         self.assertTrue(legacy.was_parsed(DUMP, sha, "queue"))

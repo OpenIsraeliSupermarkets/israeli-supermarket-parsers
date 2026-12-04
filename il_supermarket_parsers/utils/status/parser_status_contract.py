@@ -23,6 +23,7 @@ class StartedParsingStatus(BaseModel):
     scraper: str
     files_types: str
     task_id: str
+    outputs: Optional[List[str]] = None  # the configured outputs
 
 
 class CompletedParsingStatus(BaseModel):
@@ -51,7 +52,7 @@ class ProcessedFileStatus(BaseModel):
     file_type: str
     row_count: int
     task_id: str
-    outputs: Optional[List[str]] = None  # outputs that got the rows
+    # Output -> write error. Every other configured output got the rows.
     failed_outputs: Optional[Dict[str, str]] = None  # output -> write error
 
 
@@ -112,7 +113,7 @@ class ParsedFile(BaseModel):
     content_sha256: Optional[str] = None
     task_id: str
     system_timestamp: datetime
-    outputs: Optional[List[str]] = None  # outputs that have it; None = all
+    failed_outputs: Optional[List[str]] = None  # outputs that did not get it
 
 
 class AlreadyParsedFile(BaseModel):

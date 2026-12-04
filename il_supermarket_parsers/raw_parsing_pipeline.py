@@ -71,6 +71,7 @@ class RawParsingPipeline:
             limit=limit,
             enabled_file_types=enabled_file_types,
             enabled_scraper=enabled_scraper,
+            outputs=[writer.OUTPUT_NAME for writer in self.output_writer.writers],
         )
 
         async for file in self.data_loader.load(
@@ -124,11 +125,18 @@ class RawParsingPipeline:
 
             # 4. Finish the write on each output. This is the only per-output
             #    step: one output failing does not stop the others.
-            written, failed = await self._write_to(outputs, file, row_count)
+            failed = await self._write_to(outputs, file, row_count)
 
             # 5. Record the dump once, after all the writes.
+            all_failed = len(failed) == len(outputs)
             if not self._record_result(
-                parser, file, verified_rows, row_count, content_sha256, written, failed
+                parser,
+                file,
+                verified_rows,
+                row_count,
+                content_sha256,
+                failed,
+                all_failed,
             ):
                 execution_errors += 1
 
@@ -193,12 +201,11 @@ class RawParsingPipeline:
     @staticmethod
     async def _write_to(
         outputs: List[BaseOutputWriter], file, row_count: int
-    ) -> Tuple[List[str], Dict[str, str]]:
+    ) -> Dict[str, str]:
         """Finish the dump on each output (CSV: append the buffered rows).
 
-        Returns the outputs that got it and, for the others, their error.
+        Returns the error of each output that did not get it.
         """
-        written: List[str] = []
         failed: Dict[str, str] = {}
         for writer in outputs:
             try:
@@ -208,13 +215,12 @@ class RawParsingPipeline:
                         total_expected_records=row_count,
                     )
                 )
-                written.append(writer.OUTPUT_NAME)
             except (OSError, TypeError, ValueError, RuntimeError, KeyError) as error:
                 Logger.error(
                     f"Error writing {file.file_name} to {writer.OUTPUT_NAME}: {error}"
                 )
                 failed[writer.OUTPUT_NAME] = str(error)
-        return written, failed
+        return failed
 
     def _record_result(  # pylint: disable=too-many-arguments
         self,
@@ -223,17 +229,17 @@ class RawParsingPipeline:
         verified_rows: Optional[list],
         row_count: int,
         content_sha256: Optional[str],
-        written: List[str],
         failed: Dict[str, str],
+        all_failed: bool,
     ) -> bool:
         """Record the dump's one outcome, after its writes. False on failure.
 
         - no output got it: failed, with each output's error;
         - verification mismatch: failed (the rows stay, as before);
-        - otherwise: processed, listing the outputs that got it and any that
-          did not (those get it next run).
+        - otherwise: processed, listing the outputs that did not get it (they
+          get it next run).
         """
-        if not written:
+        if all_failed:
             self.parser_status.register_failed_file(
                 file,
                 row_count,
@@ -262,12 +268,10 @@ class RawParsingPipeline:
             file,
             row_count,
             content_sha256,
-            outputs=written,
             failed_outputs=failed,
         )
         Logger.debug(
-            f"Successfully processed file {file.file_name} with {row_count} rows "
-            f"into {written}"
+            f"Successfully processed file {file.file_name} with {row_count} rows"
         )
         return not failed
 
