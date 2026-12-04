@@ -13,7 +13,7 @@ import hashlib
 import os
 import uuid
 from datetime import datetime
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set
 
 from il_supermarket_scarper.utils.databases.base import AbstractDataBase
 
@@ -30,10 +30,6 @@ from .parser_status_contract import (
     StartedParsingStatus,
     RegisteredFileToProcessStatus,
 )
-
-
-# One parsed-files registry row: (content hash, outputs that did not get it).
-_RegistryRow = Tuple[Optional[str], Set[str]]
 
 
 def _now() -> datetime:
@@ -86,9 +82,9 @@ class ParserStatus:
         self.database = status_database
         self._file_logs: List[FileExecutionLog] = []
         self.task_id: uuid.UUID = str(uuid.uuid4())
-        # file name -> (hash, failed outputs) of each registry row; a None hash
-        # is an entry from before #154. Read once, then kept up to date.
-        self._parsed_hashes: Optional[Dict[str, List[_RegistryRow]]] = None
+        # file name -> its parsed-file registry rows. Read once, then kept up
+        # to date in memory.
+        self._parsed_files: Optional[Dict[str, List[ParsedFile]]] = None
 
     def _dumpfile_to_event_fields(self, dump_file: DumpFile) -> dict:
         """Minimal fields shared by all per-file contract events."""
@@ -149,25 +145,18 @@ class ParserStatus:
             **self._dumpfile_to_event_fields(dump_file),
         )
         self.database.insert_document(self.PARSED_FILES, row.dict())
-        self._registry().setdefault(dump_file.file_name, []).append(
-            (content_sha256, set(failed_outputs or []))
-        )
+        self._registry().setdefault(row.file_name, []).append(row)
 
     # -- already-parsed check (#154) ---------------------------------------
 
-    def _registry(self) -> Dict[str, List[_RegistryRow]]:
-        """The parsed-file registry as file name -> (hash, failed outputs), read once."""
-        if self._parsed_hashes is None:
-            self._parsed_hashes = {}
+    def _registry(self) -> Dict[str, List[ParsedFile]]:
+        """The parsed-file registry by file name, read from the database once."""
+        if self._parsed_files is None:
+            self._parsed_files = {}
             for doc in self.database.list_documents(self.PARSED_FILES):
-                if doc.get("file_name"):
-                    self._parsed_hashes.setdefault(doc["file_name"], []).append(
-                        (
-                            doc.get("content_sha256"),
-                            set(doc.get("failed_outputs") or []),
-                        )
-                    )
-        return self._parsed_hashes
+                row = ParsedFile(**doc)
+                self._parsed_files.setdefault(row.file_name, []).append(row)
+        return self._parsed_files
 
     def was_parsed(
         self,
@@ -191,7 +180,11 @@ class ParserStatus:
         rows = self._registry().get(file_name)
         if not rows or content_sha256 is None:
             return False
-        hashes = {row_hash for row_hash, failed in rows if output not in failed}
+        hashes = {
+            row.content_sha256
+            for row in rows
+            if output not in (row.failed_outputs or [])
+        }
         return None in hashes or content_sha256 in hashes
 
     def register_already_parsed_file(
