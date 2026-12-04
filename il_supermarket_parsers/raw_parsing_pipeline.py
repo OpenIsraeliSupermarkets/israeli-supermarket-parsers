@@ -128,15 +128,15 @@ class RawParsingPipeline:
             failed = await self._write_to(outputs, file, row_count)
 
             # 5. Record the dump once, after all the writes.
-            all_failed = len(failed) == len(outputs)
+            successful = [w.OUTPUT_NAME for w in outputs if w.OUTPUT_NAME not in failed]
             if not self._record_result(
                 parser,
                 file,
                 verified_rows,
                 row_count,
                 content_sha256,
+                successful,
                 failed,
-                all_failed,
             ):
                 execution_errors += 1
 
@@ -229,17 +229,17 @@ class RawParsingPipeline:
         verified_rows: Optional[list],
         row_count: int,
         content_sha256: Optional[str],
+        successful: List[str],
         failed: Dict[str, str],
-        all_failed: bool,
     ) -> bool:
         """Record the dump's one outcome, after its writes. False on failure.
 
         - no output got it: failed, with each output's error;
         - verification mismatch: failed (the rows stay, as before);
-        - otherwise: processed, listing the outputs that did not get it (they
-          get it next run).
+        - otherwise: processed, listing the outputs that got it and those that
+          did not (they get it next run).
         """
-        if all_failed:
+        if not successful:
             self.parser_status.register_failed_file(
                 file,
                 row_count,
@@ -268,6 +268,7 @@ class RawParsingPipeline:
             file,
             row_count,
             content_sha256,
+            successful_outputs=successful,
             failed_outputs=failed,
         )
         Logger.debug(

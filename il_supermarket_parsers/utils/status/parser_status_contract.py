@@ -52,7 +52,7 @@ class ProcessedFileStatus(BaseModel):
     file_type: str
     row_count: int
     task_id: str
-    # Output -> write error. Every other configured output got the rows.
+    successful_outputs: Optional[List[str]] = None  # outputs that got the rows
     failed_outputs: Optional[Dict[str, str]] = None  # output -> write error
 
 

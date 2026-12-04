@@ -263,17 +263,19 @@ class ParserStatus:
         dump_file: DumpFile,
         row_count: int,
         content_sha256: Optional[str] = None,
+        successful_outputs: Optional[List[str]] = None,
         failed_outputs: Optional[Dict[str, str]] = None,
     ) -> None:
         """Record that a file was parsed and written to its outputs.
 
         Call it after the writes. ``failed_outputs`` names the outputs whose
-        write failed (they get it next run); every other output got it.
+        write failed; they get it next run.
         """
         event = ProcessedFileStatus(
             system_timestamp=_now(),
             row_count=row_count,
             task_id=self.task_id,
+            successful_outputs=successful_outputs,
             failed_outputs=failed_outputs or None,
             **self._dumpfile_to_event_fields(dump_file),
         )
