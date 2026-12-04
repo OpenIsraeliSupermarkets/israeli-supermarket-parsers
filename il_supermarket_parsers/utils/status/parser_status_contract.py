@@ -8,7 +8,7 @@ Mirrors il_supermarket_scarper.utils.scraper_status_contract.
 
 from collections import defaultdict
 from datetime import datetime
-from typing import List, Optional, Set, Union
+from typing import Dict, List, Optional, Set, Union
 
 from pydantic import BaseModel, Field
 
@@ -51,10 +51,11 @@ class ProcessedFileStatus(BaseModel):
     file_type: str
     row_count: int
     task_id: str
-    # Which output this outcome is for ("csv", "queue", ...): a job that
-    # writes to several outputs records each one's result. None for entries
-    # written before outputs were recorded; those count for every output.
-    output: Optional[str] = None
+    # Outputs that got the rows ("csv", "queue", ...), and the ones whose
+    # write failed with its error. None for events written before outputs
+    # were recorded.
+    outputs: Optional[List[str]] = None
+    failed_outputs: Optional[Dict[str, str]] = None
 
 
 class RegisteredFileToProcessStatus(BaseModel):
@@ -66,10 +67,6 @@ class RegisteredFileToProcessStatus(BaseModel):
     store_folder: str
     file_type: str
     task_id: str
-    # Which output this outcome is for ("csv", "queue", ...): a job that
-    # writes to several outputs records each one's result. None for entries
-    # written before outputs were recorded; those count for every output.
-    output: Optional[str] = None
 
 
 class SkippedFileStatus(BaseModel):
@@ -81,10 +78,6 @@ class SkippedFileStatus(BaseModel):
     store_folder: str
     file_type: str
     task_id: str
-    # Which output this outcome is for ("csv", "queue", ...): a job that
-    # writes to several outputs records each one's result. None for entries
-    # written before outputs were recorded; those count for every output.
-    output: Optional[str] = None
 
 
 class FailedFileStatus(BaseModel):
@@ -99,10 +92,8 @@ class FailedFileStatus(BaseModel):
     trace: str
     row_count: int = 0
     task_id: str
-    # Which output this outcome is for ("csv", "queue", ...): a job that
-    # writes to several outputs records each one's result. None for entries
-    # written before outputs were recorded; those count for every output.
-    output: Optional[str] = None
+    # When every output's write failed: each output's error.
+    failed_outputs: Optional[Dict[str, str]] = None
 
 
 # -- Parsed-file registry --
@@ -125,10 +116,9 @@ class ParsedFile(BaseModel):
     content_sha256: Optional[str] = None
     task_id: str
     system_timestamp: datetime
-    # Which output this outcome is for ("csv", "queue", ...): a job that
-    # writes to several outputs records each one's result. None for entries
-    # written before outputs were recorded; those count for every output.
-    output: Optional[str] = None
+    # Outputs that have the dump's rows. None (entries written before
+    # outputs were recorded, and skipped dumps) counts for every output.
+    outputs: Optional[List[str]] = None
 
 
 class AlreadyParsedFile(BaseModel):
@@ -179,15 +169,14 @@ class ParserStatusOutput(BaseModel):
     def _build_per_file_status_data(self):
         """Build per-file status records and status counters.
 
-        A file may be parsed again in a later run (forced re-download), and
-        a job with several outputs records each output's result, so records
-        are keyed by ``(task_id, file_name, output)``.
+        A file may be parsed again in a later run (forced re-download), so
+        records are keyed by ``(task_id, file_name)``.
 
         Returns:
             A tuple of (per_file_dict, per_file_status_counter_dict)
-            - per_file_dict: Maps (task_id, file name, output) to status flags
+            - per_file_dict: Maps (task_id, file name) to status flags
                 (registered, processed, skipped, failed)
-            - per_file_status_counter_dict: Maps (task_id, file name, output) to list
+            - per_file_status_counter_dict: Maps (task_id, file name) to list
                 of status types for duplicate detection
         """
         per_file = defaultdict(
@@ -201,7 +190,7 @@ class ParserStatusOutput(BaseModel):
         per_file_status_counter = defaultdict(list)
 
         for event in self.events:
-            fn = (event.task_id, event.file_name, event.output)
+            fn = (event.task_id, event.file_name)
             if isinstance(event, RegisteredFileToProcessStatus):
                 per_file[fn]["registered"] = True
                 per_file_status_counter[fn].append("registered")

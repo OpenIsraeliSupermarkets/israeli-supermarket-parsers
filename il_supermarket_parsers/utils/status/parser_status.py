@@ -32,6 +32,10 @@ from .parser_status_contract import (
 )
 
 
+# One parsed-files registry row: (content hash, outputs that have the rows).
+_RegistryRow = Tuple[Optional[str], Optional[List[str]]]
+
+
 def _now() -> datetime:
     return datetime.now()
 
@@ -82,19 +86,14 @@ class ParserStatus:
         self.database = status_database
         self._file_logs: List[FileExecutionLog] = []
         self.task_id: uuid.UUID = str(uuid.uuid4())
-        # file name -> (output, hash) pairs it was parsed with. A None hash is
-        # an entry from before #154; a None output one from before outputs were
-        # recorded. Read from the database on first use, then kept in memory.
-        self._parsed_hashes: Optional[
-            Dict[str, Set[Tuple[Optional[str], Optional[str]]]]
-        ] = None
+        # file name -> (hash, outputs) of each registry row. A None hash is an
+        # entry from before #154; None outputs count for every output. Read
+        # from the database on first use, then kept up to date in memory.
+        self._parsed_hashes: Optional[Dict[str, List[_RegistryRow]]] = None
 
-    def _dumpfile_to_event_fields(
-        self, dump_file: DumpFile, output: Optional[str] = None
-    ) -> dict:
+    def _dumpfile_to_event_fields(self, dump_file: DumpFile) -> dict:
         """Minimal fields shared by all per-file contract events."""
         return {
-            "output": output,
             "file_name": dump_file.file_name,
             "store_folder": dump_file.store_folder,
             "file_type": (
@@ -139,31 +138,32 @@ class ParserStatus:
         dump_file: DumpFile,
         row_count: Optional[int],
         content_sha256: Optional[str],
-        output: Optional[str] = None,
+        outputs: Optional[List[str]] = None,
     ) -> None:
-        """Append the file to the durable parsed-file registry, for ``output``."""
+        """Append the file to the durable parsed-file registry."""
         row = ParsedFile(
             system_timestamp=_now(),
             row_count=row_count,
             content_sha256=content_sha256,
             task_id=self.task_id,
-            **self._dumpfile_to_event_fields(dump_file, output),
+            outputs=outputs,
+            **self._dumpfile_to_event_fields(dump_file),
         )
         self.database.insert_document(self.PARSED_FILES, row.dict())
-        self._registry().setdefault(dump_file.file_name, set()).add(
-            (output, content_sha256)
+        self._registry().setdefault(dump_file.file_name, []).append(
+            (content_sha256, outputs)
         )
 
     # -- already-parsed check (#154) ---------------------------------------
 
-    def _registry(self) -> Dict[str, Set[Tuple[Optional[str], Optional[str]]]]:
-        """The parsed-file registry as file name -> (output, hash), read once."""
+    def _registry(self) -> Dict[str, List[_RegistryRow]]:
+        """The parsed-file registry as file name -> (hash, outputs), read once."""
         if self._parsed_hashes is None:
             self._parsed_hashes = {}
             for doc in self.database.list_documents(self.PARSED_FILES):
                 if doc.get("file_name"):
-                    self._parsed_hashes.setdefault(doc["file_name"], set()).add(
-                        (doc.get("output"), doc.get("content_sha256"))
+                    self._parsed_hashes.setdefault(doc["file_name"], []).append(
+                        (doc.get("content_sha256"), doc.get("outputs"))
                     )
         return self._parsed_hashes
 
@@ -175,9 +175,8 @@ class ParserStatus:
     ) -> bool:
         """True when this dump, same name and same content, was parsed before.
 
-        With ``output``, only entries for that output count, plus entries
-        written before outputs were recorded (they count for every output).
-        Without it, an entry for any output counts.
+        With ``output``, only registry rows that list that output count (rows
+        without an outputs list count for every output).
 
         - Name never parsed: False.
         - Name parsed before hashes were recorded: True (we can't tell, and
@@ -187,13 +186,13 @@ class ParserStatus:
           new content must be parsed.
         - No hash (the file is missing): False, so the normal path handles it.
         """
-        entries = self._registry().get(file_name)
-        if not entries or content_sha256 is None:
+        rows = self._registry().get(file_name)
+        if not rows or content_sha256 is None:
             return False
         hashes = {
-            entry_hash
-            for entry_output, entry_hash in entries
-            if output is None or entry_output in (None, output)
+            row_hash
+            for row_hash, row_outputs in rows
+            if output is None or row_outputs is None or output in row_outputs
         }
         return None in hashes or content_sha256 in hashes
 
@@ -234,32 +233,27 @@ class ParserStatus:
         self.database.insert_document("global_status", event.dict())
 
     def register_skipped_file(
-        self,
-        dump_file: DumpFile,
-        content_sha256: Optional[str] = None,
-        output: Optional[str] = None,
+        self, dump_file: DumpFile, content_sha256: Optional[str] = None
     ) -> None:
         """Record that a file was skipped because it is not readable."""
         event = SkippedFileStatus(
             system_timestamp=_now(),
             task_id=self.task_id,
-            **self._dumpfile_to_event_fields(dump_file, output),
+            **self._dumpfile_to_event_fields(dump_file),
         )
         self.database.insert_document("events", event.dict())
-        self._record_parsed_file(dump_file, None, content_sha256, output)
+        self._record_parsed_file(dump_file, None, content_sha256)
 
         fields = self._dumpfile_to_execution_log_fields(dump_file)
-        fields.update({"loaded": False, "succusfull": None, "output": output})
+        fields.update({"loaded": False, "succusfull": None})
         self._file_logs.append(FileExecutionLog(**fields))
 
-    def registered_file_to_process(
-        self, dump_file: DumpFile, output: Optional[str] = None
-    ) -> None:
+    def registered_file_to_process(self, dump_file: DumpFile) -> None:
         """Record that a file was registered to be processed."""
         event = RegisteredFileToProcessStatus(
             system_timestamp=_now(),
             task_id=self.task_id,
-            **self._dumpfile_to_event_fields(dump_file, output),
+            **self._dumpfile_to_event_fields(dump_file),
         )
         self.database.insert_document("events", event.dict())
 
@@ -268,26 +262,28 @@ class ParserStatus:
         dump_file: DumpFile,
         row_count: int,
         content_sha256: Optional[str] = None,
-        output: Optional[str] = None,
+        outputs: Optional[List[str]] = None,
+        failed_outputs: Optional[Dict[str, str]] = None,
     ) -> None:
-        """Record that a file was parsed successfully into ``output``."""
+        """Record that a file was parsed and written to ``outputs``.
+
+        Call it after the writes. ``failed_outputs`` names the outputs whose
+        write failed; they are not in the registry, so they get it next run.
+        """
         event = ProcessedFileStatus(
             system_timestamp=_now(),
             row_count=row_count,
             task_id=self.task_id,
-            **self._dumpfile_to_event_fields(dump_file, output),
+            outputs=outputs,
+            failed_outputs=failed_outputs or None,
+            **self._dumpfile_to_event_fields(dump_file),
         )
         self.database.insert_document("events", event.dict())
-        self._record_parsed_file(dump_file, row_count, content_sha256, output)
+        self._record_parsed_file(dump_file, row_count, content_sha256, outputs)
 
         fields = self._dumpfile_to_execution_log_fields(dump_file)
         fields.update(
-            {
-                "loaded": True,
-                "succusfull": True,
-                "detected_num_rows": row_count,
-                "output": output,
-            }
+            {"loaded": True, "succusfull": True, "detected_num_rows": row_count}
         )
         self._file_logs.append(FileExecutionLog(**fields))
 
@@ -297,16 +293,17 @@ class ParserStatus:
         row_count: int,
         error: Exception,
         trace: str,
-        output: Optional[str] = None,
+        failed_outputs: Optional[Dict[str, str]] = None,
     ) -> None:
-        """Record that a file failed during processing (for ``output``)."""
+        """Record that a file failed (parse, check, or every output's write)."""
         event = FailedFileStatus(
             system_timestamp=_now(),
             row_count=row_count,
             error=str(error),
             trace=trace,
             task_id=self.task_id,
-            **self._dumpfile_to_event_fields(dump_file, output),
+            failed_outputs=failed_outputs,
+            **self._dumpfile_to_event_fields(dump_file),
         )
         self.database.insert_document("events", event.dict())
 
@@ -318,7 +315,6 @@ class ParserStatus:
                 "detected_num_rows": row_count,
                 "error": str(error),
                 "trace": trace,
-                "output": output,
             }
         )
         self._file_logs.append(FileExecutionLog(**fields))
