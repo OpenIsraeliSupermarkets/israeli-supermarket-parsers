@@ -6,6 +6,10 @@ from ..loading_utils import DumpFile
 class BaseDataLoader(ABC):
     """Abstract base class for data loaders"""
 
+    # True when the dumps stay on disk between runs, so a dump a run left
+    # unfinished can be found and parsed again first (#163).
+    KEEPS_DUMPS = False
+
     def loader_label(self) -> str:
         """Short name for this loader (for logging and diagnostics)."""
         return self.__class__.__name__

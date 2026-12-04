@@ -1,6 +1,6 @@
 import traceback
 import xml.etree.ElementTree as ET
-from typing import Dict, List, Optional, Tuple
+from typing import AsyncIterator, Dict, List, Optional, Tuple
 
 
 from .parser_factory import ParserFactory
@@ -9,6 +9,7 @@ from .utils.data_loaders import BaseDataLoader
 from .utils.output_writers import BaseOutputWriter
 from .utils.status import ParserStatus
 from .utils.status.parser_status import dump_file_sha256
+from .utils.loading_utils import DumpFile
 from .utils.types import ExecutionLog, FileCompleteMessage
 from .utils.extraction_verification import (
     ExtractionVerification,
@@ -89,10 +90,8 @@ class RawParsingPipeline:
             output_state=self.output_writer.output_state(),
         )
 
-        async for file in self.data_loader.load(
-            limit=limit,
-            enabled_scraper=[enabled_scraper],
-            files_types=[enabled_file_types],
+        async for file in self._dumps_in_order(
+            limit, enabled_scraper, enabled_file_types
         ):
             Logger.debug(f"Processing file {file.file_name}")
             content_sha256 = dump_file_sha256(file)
@@ -176,6 +175,44 @@ class RawParsingPipeline:
             output_path=self.output_writer.get_path(),
             total_files=len(files_to_process),
         )
+
+    async def _dumps_in_order(
+        self, limit: Optional[int], enabled_scraper: str, enabled_file_types: str
+    ) -> AsyncIterator[DumpFile]:
+        """The loader's dumps, with the one the previous run left unfinished
+        first, so the CSV continues from the dump it was cut back to.
+
+        When that dump is gone (deleted, or a queue lost it on the crash),
+        record it as failed and go on with the others.
+        """
+        dumps = self.data_loader.load(
+            limit=limit,
+            enabled_scraper=[enabled_scraper],
+            files_types=[enabled_file_types],
+        )
+        interrupted = self.parser_status.interrupted_dump()
+
+        # No dump was left unfinished: the loader's order as is.
+        if interrupted is None:
+            async for dump in dumps:
+                yield dump
+            return
+
+        # A queue doesn't keep its dumps: the interrupted one can't come back.
+        if not self.data_loader.KEEPS_DUMPS:
+            self.parser_status.register_interrupted_dump_missing(interrupted)
+            async for dump in dumps:
+                yield dump
+            return
+
+        # A folder is listed in full anyway; pull the interrupted dump forward.
+        found = [dump async for dump in dumps]
+        first = [d for d in found if d.file_name == interrupted.file_name]
+        if not first:
+            Logger.error(f"Interrupted dump {interrupted.file_name} is missing")
+            self.parser_status.register_interrupted_dump_missing(interrupted)
+        for dump in first + [d for d in found if d not in first]:
+            yield dump
 
     def _outputs_missing(
         self, file_name: str, content_sha256: Optional[str]

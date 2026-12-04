@@ -13,6 +13,8 @@ from .base_data_loader import BaseDataLoader
 class DataLoader(BaseDataLoader):
     """class for loading dump files from the folder"""
 
+    KEEPS_DUMPS = True
+
     def __init__(self, folder: str, empty_store_id: str = "0000") -> None:
         self.folder = folder
         self.empty_store_id = empty_store_id

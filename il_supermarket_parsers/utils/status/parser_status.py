@@ -241,6 +241,36 @@ class ParserStatus:
         )
         return OutputState(**latest["output_state"])
 
+    def interrupted_dump(self) -> Optional[RegisteredFileToProcessStatus]:
+        """The dump a previous run started but never finished, or None.
+
+        Each dump gets "registered" before it is parsed and a result
+        ("processed" or "failed") after its write, one dump at a time. So the
+        last "registered" with no result after it is the interrupted dump.
+        """
+        interrupted = None
+        for doc in self.database.list_documents("events"):
+            if doc.get("status") == "registered":
+                interrupted = RegisteredFileToProcessStatus(**doc)
+            elif interrupted and doc.get("file_name") == interrupted.file_name:
+                interrupted = None
+        return interrupted
+
+    def register_interrupted_dump_missing(
+        self, interrupted: RegisteredFileToProcessStatus
+    ) -> None:
+        """Record that the interrupted dump is gone, so it can't be finished."""
+        event = FailedFileStatus(
+            system_timestamp=_now(),
+            file_name=interrupted.file_name,
+            store_folder=interrupted.store_folder,
+            file_type=interrupted.file_type,
+            error="the interrupted dump is missing, so its rows can't be written",
+            trace="resume interrupted dump",
+            task_id=self.task_id,
+        )
+        self.database.insert_document("events", event.dict())
+
     def on_parsing_start(
         self,
         limit: Optional[int],

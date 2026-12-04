@@ -241,6 +241,51 @@ class TestCrashSafeOutput(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._csv(paths), await self._clean_csv())
         self.assertCountEqual(self._parsed(paths), [FIRST_FILE, SECOND_FILE])
 
+    # -- resuming from the interrupted dump ----------------------------------
+
+    def _stop_first_dump_before_record(self):
+        """A patch that stops the run after the first dump's append."""
+        return patch.object(
+            ParserStatus,
+            "register_processed_file",
+            self._on_nth_call(REAL_REGISTER_PROCESSED, 1, before=True),
+        )
+
+    async def test_interrupted_dump_goes_first(self):
+        """The next run starts with the dump that was cut off, before an older one."""
+        paths = self._workspace("stopped")
+        with self._stop_first_dump_before_record(), self.assertRaises(Killed):
+            await self._run(paths)
+
+        # A dump dated before every other one arrives between the runs.
+        older = "PriceFull7290027600007-003-20241231.xml"
+        store = os.path.join(paths["root"], STORE_FOLDER)
+        with open(os.path.join(store, older), "w", encoding="utf-8") as handle:
+            handle.write(_pricefull_xml())
+
+        await self._run(paths)
+        self.assertEqual(self._parsed(paths), [FIRST_FILE, older, SECOND_FILE])
+
+    async def test_missing_interrupted_dump_is_failed_and_the_rest_continue(self):
+        """The cut-off dump was deleted: recorded failed, the others are parsed."""
+        paths = self._workspace("stopped")
+        with self._stop_first_dump_before_record(), self.assertRaises(Killed):
+            await self._run(paths)
+        os.remove(os.path.join(paths["root"], STORE_FOLDER, FIRST_FILE))
+
+        status = await self._run(paths)
+
+        failed = [
+            event
+            for event in status.database.list_documents("events")
+            if event["status"] == "failed"
+        ]
+        self.assertEqual([event["file_name"] for event in failed], [FIRST_FILE])
+        self.assertIn("missing", failed[0]["error"])
+        self.assertEqual(self._parsed(paths), [SECOND_FILE])
+        self.assertNotIn(FIRST_FILE, self._csv(paths))
+        self.assertIsNone(status.interrupted_dump())
+
     async def test_failed_append_is_cut_back_at_once(self):
         """Disk full mid-append: cut back in the same run, file recorded failed."""
         paths = self._workspace("stopped")
