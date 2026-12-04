@@ -9,8 +9,20 @@ from ..loading_utils import DumpFile
 class MultiOutputWriter(BaseOutputWriter):
     """Fan-out writer that delegates every call concurrently to multiple writers."""
 
+    OUTPUT_NAME = "multi"
+
     def __init__(self, writers: List[BaseOutputWriter]):
+        # Each output's results are recorded under its own name, so two
+        # outputs of the same kind would share (and confuse) one record.
+        names = [w.OUTPUT_NAME for w in writers]
+        if len(set(names)) != len(names):
+            raise ValueError(f"each output kind may be configured once: {names}")
         self._writers = writers
+
+    @property
+    def writers(self) -> List[BaseOutputWriter]:
+        """The outputs this writer fans out to."""
+        return list(self._writers)
 
     async def initialize(self) -> None:
         await asyncio.gather(*(w.initialize() for w in self._writers))

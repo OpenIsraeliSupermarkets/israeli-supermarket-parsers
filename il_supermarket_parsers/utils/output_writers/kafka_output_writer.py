@@ -10,6 +10,8 @@ from ..loading_utils import DumpFile
 class KafkaOutputWriter(BaseOutputWriter):
     """Kafka output writer with column alignment"""
 
+    OUTPUT_NAME = "kafka"
+
     def __init__(self, bootstrap_servers: List[str], topic_template: str):
         """
         Initialize Kafka output writer

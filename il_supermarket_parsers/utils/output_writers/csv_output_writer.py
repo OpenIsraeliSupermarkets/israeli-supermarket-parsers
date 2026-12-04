@@ -47,6 +47,8 @@ class CSVOutputWriter(BaseOutputWriter):
 
     """
 
+    OUTPUT_NAME = "csv"
+
     EMPTY_STRING = "''"
     CELL_TO_BE_SMOTED = np.nan
     # Legacy sibling name used by older column-rewrite implementations.

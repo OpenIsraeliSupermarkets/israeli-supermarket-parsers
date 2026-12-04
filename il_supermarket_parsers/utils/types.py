@@ -135,6 +135,8 @@ class FileExecutionLog(BaseModel):
     detected_num_rows: Optional[int] = None
     error: Optional[str] = None
     trace: Optional[str] = None
+    # Which output this result is for ("csv", "queue", ...).
+    output: Optional[str] = None
 
     def to_dict(self):
         """Convert to dictionary representation (backward compatibility)"""

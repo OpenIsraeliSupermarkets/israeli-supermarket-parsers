@@ -1,6 +1,6 @@
 import traceback
 import xml.etree.ElementTree as ET
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 
 from .parser_factory import ParserFactory
@@ -79,12 +79,20 @@ class RawParsingPipeline:
             files_types=[enabled_file_types],
         ):
             Logger.debug(f"Processing file {file.file_name}")
-
-            # Same name and same content parsed before (#154): its rows are
-            # already in the output. This happens when a killed run leaves its
-            # dumps on disk and the next run finds them again.
             content_sha256 = dump_file_sha256(file)
-            if self.parser_status.was_parsed(file.file_name, content_sha256):
+
+            # 1. Which outputs still need this dump? Each output records its
+            #    own result, so a dump that reached the CSV but not the queue
+            #    is written to the queue only. Same name and same content
+            #    parsed before (#154) means that output already has its rows.
+            outputs = [
+                writer
+                for writer in self.output_writer.writers
+                if not self.parser_status.was_parsed(
+                    file.file_name, content_sha256, writer.OUTPUT_NAME
+                )
+            ]
+            if not outputs:
                 Logger.info(
                     f"File {file.file_name} was already parsed with the same "
                     "content, skipping"
@@ -94,52 +102,26 @@ class RawParsingPipeline:
 
             files_to_process.append(file)
 
+            # 2. An empty dump has no rows: record it as skipped per output.
             if not file.is_expected_to_be_readable:
-                self.parser_status.register_skipped_file(file, content_sha256)
+                for writer in outputs:
+                    self.parser_status.register_skipped_file(
+                        file, content_sha256, output=writer.OUTPUT_NAME
+                    )
                 Logger.debug(f"File {file.file_name} is empty, skipping")
                 continue
 
-            self.parser_status.registered_file_to_process(file)
+            for writer in outputs:
+                self.parser_status.registered_file_to_process(
+                    file, output=writer.OUTPUT_NAME
+                )
 
+            # 3. Parse the dump once and send each row to every output that
+            #    needs it. A parse error fails the dump for all of them.
             row_count = 0
-            write_error_count = 0
             try:
                 parser: BaseFileConverter = parser_class()
-
-                await self.output_writer.initialize_new_file(file)
-
-                verified_rows = [] if self.verify else None
-                async for row in parser.read(file, run_validation=self.verify):
-                    if verified_rows is not None:
-                        verified_rows.append(row)
-                    try:
-                        await self.output_writer.write_row(row)
-                    except (
-                        OSError,
-                        TypeError,
-                        ValueError,
-                        RuntimeError,
-                        KeyError,
-                    ) as error:
-                        Logger.error(f"Error writing row {row} to output: {error}")
-                        write_error_count += 1
-                    row_count += 1
-
-                if not self._record_parsed_file(
-                    parser, file, verified_rows, row_count, content_sha256
-                ):
-                    execution_errors += 1
-                verified_rows = None
-                await self.output_writer.write_file_complete(
-                    FileCompleteMessage(
-                        file_name=file.file_name,
-                        total_expected_records=row_count,
-                    )
-                )
-                Logger.debug(
-                    f"Successfully processed file {file.file_name} with {row_count} rows"
-                )
-
+                row_count, verified_rows = await self._parse_into(parser, file, outputs)
             except (
                 OSError,
                 TypeError,
@@ -149,10 +131,28 @@ class RawParsingPipeline:
                 ET.ParseError,
             ) as error:
                 Logger.error(f"Error processing file {file.file_name}: {error}")
-                execution_errors += 1
-                self.parser_status.register_failed_file(
-                    file, row_count, error, traceback.format_exc()
-                )
+                for writer in outputs:
+                    execution_errors += 1
+                    self.parser_status.register_failed_file(
+                        file,
+                        row_count,
+                        error,
+                        traceback.format_exc(),
+                        output=writer.OUTPUT_NAME,
+                    )
+                continue
+
+            # 4. Check the rows against the XML when verification is on. The
+            #    check is about the parse, so its result holds for every output.
+            verify_error = self._verify(parser, file, verified_rows)
+
+            # 5. Record and finish each output on its own: one output failing
+            #    does not change another's result.
+            for writer in outputs:
+                if not await self._finish_output(
+                    writer, file, row_count, content_sha256, verify_error
+                ):
+                    execution_errors += 1
 
         self.parser_status.on_parsing_completed(
             enabled_scraper=enabled_scraper,
@@ -162,34 +162,103 @@ class RawParsingPipeline:
             total_files=len(files_to_process),
         )
 
-    def _record_parsed_file(
+    async def _parse_into(
+        self, parser: BaseFileConverter, file, outputs: List[BaseOutputWriter]
+    ) -> Tuple[int, Optional[list]]:
+        """Parse the dump once and write every row to each of ``outputs``.
+
+        Returns the row count and, when verification is on, the rows kept for
+        the check. A row one output fails to take is logged and skipped for
+        that output, as before.
+        """
+        for writer in outputs:
+            await writer.initialize_new_file(file)
+
+        row_count = 0
+        verified_rows = [] if self.verify else None
+        async for row in parser.read(file, run_validation=self.verify):
+            if verified_rows is not None:
+                verified_rows.append(row)
+            for writer in outputs:
+                try:
+                    await writer.write_row(row)
+                except (
+                    OSError,
+                    TypeError,
+                    ValueError,
+                    RuntimeError,
+                    KeyError,
+                ) as error:
+                    Logger.error(
+                        f"Error writing row {row} to {writer.OUTPUT_NAME}: {error}"
+                    )
+            row_count += 1
+        return row_count, verified_rows
+
+    @staticmethod
+    def _verify(
+        parser: BaseFileConverter, file, verified_rows: Optional[list]
+    ) -> Optional[ValueError]:
+        """Check the parsed rows against the XML; return the mismatch, if any."""
+        if verified_rows is None:
+            return None
+        try:
+            parser.verify_extraction(file, verified_rows)
+            return None
+        except ValueError as error:
+            Logger.error(
+                f"Extraction verification failed for {file.file_name}: {error}"
+            )
+            return error
+
+    async def _finish_output(  # pylint: disable=too-many-arguments
         self,
-        parser: BaseFileConverter,
+        writer: BaseOutputWriter,
         file,
-        verified_rows: Optional[list],
         row_count: int,
         content_sha256: Optional[str],
+        verify_error: Optional[ValueError],
     ) -> bool:
-        """Verify the file when enabled and record its outcome.
+        """Flush one output's rows for the dump, then record its result.
 
-        Returns False when extraction verification found a mismatch; the file
-        is then recorded as failed (its rows are already written).
+        The result is recorded only after the write succeeded, so an output
+        whose write failed is recorded "failed" and gets the dump next run.
+        Returns False when that output failed (verification or its write).
         """
-        if verified_rows is not None:
-            try:
-                parser.verify_extraction(file, verified_rows)
-            except ValueError as error:
-                Logger.error(
-                    f"Extraction verification failed for {file.file_name}: {error}"
+        output = writer.OUTPUT_NAME
+
+        # 1. Finish the dump on this output (CSV: append the buffered rows).
+        try:
+            await writer.write_file_complete(
+                FileCompleteMessage(
+                    file_name=file.file_name,
+                    total_expected_records=row_count,
                 )
-                self.parser_status.register_failed_file(
-                    file,
-                    row_count,
-                    error,
-                    f"extraction verification ({type(error).__name__})",
-                )
-                return False
-        self.parser_status.register_processed_file(file, row_count, content_sha256)
+            )
+        except (OSError, TypeError, ValueError, RuntimeError, KeyError) as error:
+            Logger.error(f"Error writing {file.file_name} to {output}: {error}")
+            self.parser_status.register_failed_file(
+                file, row_count, error, traceback.format_exc(), output=output
+            )
+            return False
+
+        # 2. Then record it. A failed check marks it failed; its rows stay.
+        if verify_error is not None:
+            self.parser_status.register_failed_file(
+                file,
+                row_count,
+                verify_error,
+                f"extraction verification ({type(verify_error).__name__})",
+                output=output,
+            )
+            return False
+        self.parser_status.register_processed_file(
+            file, row_count, content_sha256, output=output
+        )
+        Logger.debug(
+            f"Successfully processed file {file.file_name} with {row_count} rows "
+            f"into {output}"
+        )
         return True
 
     def get_parser_status(self) -> ParserStatus:

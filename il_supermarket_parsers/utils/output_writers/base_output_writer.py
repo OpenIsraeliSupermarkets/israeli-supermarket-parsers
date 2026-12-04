@@ -11,6 +11,14 @@ if TYPE_CHECKING:
 class BaseOutputWriter(ABC):
     """Abstract base class for output writers"""
 
+    # The name this output's results are recorded under in the parser status.
+    OUTPUT_NAME = "output"
+
+    @property
+    def writers(self) -> List["BaseOutputWriter"]:
+        """The single outputs behind this writer (itself, unless a fan-out)."""
+        return [self]
+
     @abstractmethod
     async def write_row(self, row: dict) -> None:
         """

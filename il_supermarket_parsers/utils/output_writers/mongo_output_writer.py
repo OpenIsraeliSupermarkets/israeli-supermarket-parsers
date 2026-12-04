@@ -11,6 +11,8 @@ from ..loading_utils import DumpFile
 class MongoOutputWriter(BaseOutputWriter):
     """MongoDB output writer with column alignment (same rules as Kafka writer)."""
 
+    OUTPUT_NAME = "mongo"
+
     def __init__(
         self,
         connection_url: str,
