@@ -72,10 +72,15 @@ class RawParsingPipeline:
         await self.output_writer.initialize()
 
         # A previous run may have stopped mid-dump: rows appended to the CSV
-        # but the dump never recorded. Cut the CSV back to what the status
+        # but the dump never recorded. Cut the CSV back to the size the status
         # records; that dump is not recorded as parsed, so it is parsed again.
         await self.output_writer.restore_output(
             self.parser_status.recorded_output_state()
+        )
+
+        # A header rewrite changes the CSV's size too, so it is recorded.
+        self.output_writer.record_header_rewrites_with(
+            self.parser_status.register_header_rewrite
         )
 
         Logger.info("Starting streaming file processing")

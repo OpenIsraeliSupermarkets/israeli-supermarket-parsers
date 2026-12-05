@@ -22,16 +22,16 @@ def _omitted_when_empty():
 
 
 class OutputState(BaseModel):
-    """The job's CSV right after a recorded step (#163).
+    """The job's CSV size after a recorded step (#163).
 
     A parse job writes at most one CSV (other outputs keep no local file). The
-    parser records this only after the rows are on disk. At the next start,
-    anything past the latest recorded state came from a dump that was never
-    recorded, and is cut off.
+    parser records its size after every step that changes it: a dump's rows
+    appended, or the header rewritten for a new column. At the next start,
+    the bytes past the latest recorded size came from a step that was never
+    recorded, and are cut off without reading the file.
     """
 
     path: str
-    rows: int = 0  # data rows, header not counted
     size: int = 0  # bytes; 0 means the file did not exist
 
 
@@ -144,6 +144,21 @@ class ParsedFile(BaseModel):
     failed_outputs: Optional[List[str]] = _omitted_when_empty()  # did not get it
     # The CSV right after this dump's write (#163).
     output_state: Optional[OutputState] = _omitted_when_empty()
+
+
+class HeaderRewrite(BaseModel):
+    """The CSV header was rewritten to add a dump's new columns (#163).
+
+    Recorded before the rewritten file replaces the old one: a stop between
+    the two leaves the CSV smaller than recorded, which is kept as is, and
+    never larger, which would be cut mid-row. Kept apart from ``events``,
+    which holds one lifecycle per dump.
+    """
+
+    system_timestamp: datetime
+    new_columns: List[str]
+    output_state: OutputState
+    task_id: str
 
 
 class AlreadyParsedFile(BaseModel):

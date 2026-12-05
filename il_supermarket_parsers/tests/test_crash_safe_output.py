@@ -73,6 +73,7 @@ REAL_APPEND_COLUMNS = (
     CSVOutputWriter._append_columns_to_csv_sync  # pylint: disable=protected-access
 )
 REAL_REGISTER_PROCESSED = ParserStatus.register_processed_file
+REAL_REGISTER_HEADER_REWRITE = ParserStatus.register_header_rewrite
 
 
 class Killed(SystemExit):
@@ -195,6 +196,32 @@ class TestCrashSafeOutput(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.assertEqual(self._csv(paths), await self._clean_csv())
+
+    async def test_stop_before_header_rewrite_is_recorded(self):
+        """Rewritten copy on disk, not recorded: the CSV is untouched, the
+        copy is removed next run."""
+        paths = await self._stop_then_rerun(
+            patch.object(
+                ParserStatus,
+                "register_header_rewrite",
+                self._on_nth_call(REAL_REGISTER_HEADER_REWRITE, 1, before=True),
+            )
+        )
+        self.assertEqual(self._csv(paths), await self._clean_csv())
+        self.assertEqual(os.listdir(paths["output"]), [CSV_NAME])
+
+    async def test_stop_after_header_rewrite_is_recorded(self):
+        """Rewrite recorded but the copy not yet in place: the CSV is smaller
+        than recorded, kept as is, and the header is rewritten again."""
+        paths = await self._stop_then_rerun(
+            patch.object(
+                ParserStatus,
+                "register_header_rewrite",
+                self._on_nth_call(REAL_REGISTER_HEADER_REWRITE, 1, before=False),
+            )
+        )
+        self.assertEqual(self._csv(paths), await self._clean_csv())
+        self.assertEqual(os.listdir(paths["output"]), [CSV_NAME])
 
     async def test_stop_after_header_rewrite(self):
         """New column written to the header, rows not yet appended."""
@@ -321,15 +348,34 @@ class TestCrashSafeOutput(unittest.IsolatedAsyncioTestCase):
         await self._run(paths)
         self.assertEqual(self._csv(paths), await self._clean_csv())
 
-    async def test_complete_csv_is_not_scanned(self):
-        """A CSV matching its record needs only a size check at start."""
+    async def test_cut_back_never_reads_the_csv(self):
+        """A CSV however large is cut back by its size alone, never opened."""
         paths = self._workspace("stopped")
-        await self._run(paths)
+        await self._run_first_file_only(paths)
+        csv_path = os.path.join(paths["output"], CSV_NAME)
+        with open(csv_path, encoding="utf-8") as handle:
+            first_file_only = handle.read()
         with patch.object(
-            CSVOutputWriter, "_record_ends", side_effect=AssertionError("scanned")
-        ):
+            ParserStatus,
+            "register_processed_file",
+            self._on_nth_call(REAL_REGISTER_PROCESSED, 1, before=True),
+        ), self.assertRaises(Killed):
             await self._run(paths)
-        self.assertEqual(self._csv(paths), await self._clean_csv())
+
+        recorded = ParserStatus(
+            JsonDataBase(f"{SCRAPER}_{FILE_TYPE}".lower(), base_path=paths["status"])
+        ).recorded_output_state()
+        writer = CSVOutputWriter(paths["output"], CSV_NAME[: -len(".csv")])
+        with patch("builtins.open", side_effect=AssertionError("opened the CSV")):
+            await writer.restore_output(recorded)
+
+        # Back to the first file's rows, under the header the second one widened.
+        with open(csv_path, encoding="utf-8") as handle:
+            restored = handle.read()
+        self.assertEqual(os.path.getsize(csv_path), recorded.size)
+        self.assertNotEqual(restored, first_file_only)
+        self.assertNotIn(SECOND_FILE, restored)
+        self.assertTrue(restored.endswith("\n"))
 
     async def test_csv_without_recorded_state_is_kept(self):
         """A CSV written before #163 (no state recorded) is left as is."""
@@ -342,7 +388,7 @@ class TestCrashSafeOutput(unittest.IsolatedAsyncioTestCase):
         await writer.restore_output(None)
         with open(csv_path, encoding="utf-8") as handle:
             self.assertEqual(handle.read(), "a,b\n1,2\n")
-        self.assertEqual(writer.output_state().rows, 1)
+        self.assertEqual(writer.output_state().size, len("a,b\n1,2\n"))
 
     # -- helpers for tests that start from one parsed file -----------------
 

@@ -24,6 +24,7 @@ from .parser_status_contract import (
     AlreadyParsedFile,
     CompletedParsingStatus,
     FailedFileStatus,
+    HeaderRewrite,
     OutputState,
     ParsedFile,
     ProcessedFileStatus,
@@ -88,6 +89,7 @@ class ParserStatus:
     FAILED = "failed"
     COMPLETED = "completed"
     PARSED_FILES = "parsed_files"
+    HEADER_REWRITES = "header_rewrites"
     ALREADY_PARSED = "already_parsed"
 
     def __init__(self, status_database: AbstractDataBase) -> None:
@@ -225,12 +227,16 @@ class ParserStatus:
 
     def _load(self, collection: str) -> list:
         """A status collection's documents, each loaded into its contract model:
-        by its "status" field, or ParsedFile for a parsed_files row."""
+        by its "status" field, or by the collection for one without it."""
+        model_without_status = {
+            self.PARSED_FILES: ParsedFile,
+            self.HEADER_REWRITES: HeaderRewrite,
+        }
         return [
             (
                 _MODEL_BY_STATUS[doc["status"]](**doc)
                 if "status" in doc
-                else ParsedFile(**doc)
+                else model_without_status[collection](**doc)
             )
             for doc in self.database.list_documents(collection)
         ]
@@ -238,24 +244,42 @@ class ParserStatus:
     def recorded_output_state(self) -> Optional[OutputState]:
         """The latest recorded state of the job's CSV, or None if there is none.
 
-        Every record is written only after its step is done (rows appended, or
-        the CSV found at start), so the latest one says how far the CSV is
-        known to be complete. It can be on the run start, a parsed file, or a
-        failed file (a failed check keeps its rows).
+        Every record is written only after its step is done (the CSV found at
+        start, a dump's rows appended, a failed check that kept its rows), or
+        just before a header rewrite takes effect. So the latest one says how
+        far the CSV is known to be complete. Collections are listed in step
+        order, so a timestamp tie goes to the later step.
         """
         records = [
             record
-            for collection in ("global_status", "events", self.PARSED_FILES)
+            for collection in (
+                "global_status",
+                self.HEADER_REWRITES,
+                "events",
+                self.PARSED_FILES,
+            )
             for record in self._load(collection)
             if getattr(record, "output_state", None)
         ]
         if not records:
             return None
-        latest = max(
-            records,
-            key=lambda record: (record.system_timestamp, record.output_state.rows),
-        )
+        latest = sorted(records, key=lambda record: record.system_timestamp)[-1]
         return latest.output_state
+
+    def register_header_rewrite(
+        self, new_columns: List[str], output_state: OutputState
+    ) -> None:
+        """Record the CSV's size once its header is rewritten for new columns.
+
+        Called with the rewritten copy's size, before it replaces the CSV.
+        """
+        record = HeaderRewrite(
+            system_timestamp=_now(),
+            new_columns=new_columns,
+            output_state=output_state,
+            task_id=self.task_id,
+        )
+        self.database.insert_document(self.HEADER_REWRITES, record.dict())
 
     def interrupted_dump(self) -> Optional[RegisteredFileToProcessStatus]:
         """The dump a previous run started but never finished, or None.

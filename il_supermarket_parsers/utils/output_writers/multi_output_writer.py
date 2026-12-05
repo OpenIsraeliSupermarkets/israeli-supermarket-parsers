@@ -1,5 +1,5 @@
 import asyncio
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 from .base_output_writer import BaseOutputWriter
 from ..types import FileCompleteMessage
@@ -47,6 +47,12 @@ class MultiOutputWriter(BaseOutputWriter):
 
     async def restore_output(self, recorded: Optional[OutputState]) -> None:
         await asyncio.gather(*(w.restore_output(recorded) for w in self._writers))
+
+    def record_header_rewrites_with(
+        self, record: Callable[[List[str], OutputState], None]
+    ) -> None:
+        for writer in self._writers:
+            writer.record_header_rewrites_with(record)
 
     def exists(self) -> bool:
         return any(w.exists() for w in self._writers)
