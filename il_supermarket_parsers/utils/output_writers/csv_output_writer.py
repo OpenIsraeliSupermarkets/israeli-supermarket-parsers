@@ -2,9 +2,10 @@ import os
 import json
 import asyncio
 import csv
+import glob
 import sys
 import tempfile
-from typing import Any, List
+from typing import Any, Callable, List, Optional
 
 import pandas as pd
 import numpy as np
@@ -12,6 +13,7 @@ from .base_output_writer import BaseOutputWriter
 from ..logger import Logger
 from ..loading_utils import DumpFile
 from ..types import FileCompleteMessage
+from ..status.parser_status_contract import OutputState
 
 
 def _allow_large_csv_fields() -> None:
@@ -65,6 +67,10 @@ class CSVOutputWriter(BaseOutputWriter):
         self._existing_columns: List[str] = []
         self._reduce_duplicates = reduce_duplicates
         self._buffer: list[dict] = []
+        # Records the CSV's size before a header rewrite takes effect (#163).
+        self._record_header_rewrite: Optional[
+            Callable[[List[str], OutputState], None]
+        ] = None
         self.output_folder = output_folder
         self.csv_file_name = csv_file_name
         self.output_path = os.path.join(
@@ -90,10 +96,19 @@ class CSVOutputWriter(BaseOutputWriter):
         """Path of the pre-fix sibling temp file (`*_temp.csv`)."""
         return self.output_path[: -len(".csv")] + self._LEGACY_TEMP_SUFFIX
 
+    def _rewrite_temp_paths(self) -> List[str]:
+        """Rewritten copies left by a run that stopped before replacing the CSV."""
+        output_dir = os.path.dirname(self.output_path) or "."
+        return glob.glob(
+            os.path.join(
+                output_dir, glob.escape(f".{self.csv_file_name}.") + "*.csv.tmp"
+            )
+        )
+
     def _cleanup_stale_temp_files(self) -> None:
         """Remove leftover rewrite temps from prior interrupted runs."""
         self._cleanup_stale_temp()
-        for path in (self._legacy_temp_path(),):
+        for path in [self._legacy_temp_path()] + self._rewrite_temp_paths():
             if os.path.exists(path):
                 try:
                     os.remove(path)
@@ -205,15 +220,98 @@ class CSVOutputWriter(BaseOutputWriter):
 
         file_exists = os.path.exists(self.output_path)
         mode = "a" if file_exists else "w"
-        df.to_csv(
-            self.output_path,
-            index=False,
-            mode=mode,
-            header=not self._header_written,
-            encoding="utf-8",
-        )
+        size_before = os.path.getsize(self.output_path) if file_exists else 0
+
+        # Append this file's rows in one write. If the write fails (disk full),
+        # take back whatever part of it landed, so no half block stays (#163).
+        try:
+            df.to_csv(
+                self.output_path,
+                index=False,
+                mode=mode,
+                header=not self._header_written,
+                encoding="utf-8",
+            )
+        except Exception:
+            Logger.error(
+                f"Appending to {self.output_path} failed; "
+                f"cutting it back to {size_before} bytes"
+            )
+            self._cut_to_size(size_before)
+            raise
         if not self._header_written:
             self._header_written = True
+
+    def output_state(self) -> OutputState:
+        """This CSV's size right now (0 when it does not exist)."""
+        if not os.path.exists(self.output_path):
+            return OutputState(path=self.output_path, size=0)
+        return OutputState(
+            path=self.output_path, size=os.path.getsize(self.output_path)
+        )
+
+    def record_header_rewrites_with(
+        self, record: Callable[[List[str], OutputState], None]
+    ) -> None:
+        self._record_header_rewrite = record
+
+    async def restore_output(self, recorded: Optional[OutputState]) -> None:
+        """Cut the CSV back to its latest recorded size."""
+        # A record for another path (the output folder moved) says nothing
+        # about this CSV.
+        if recorded is not None and recorded.path != self.output_path:
+            recorded = None
+        await asyncio.to_thread(self._restore_sync, recorded)
+
+    def _restore_sync(self, state: Optional[OutputState]) -> None:
+        """Compare the CSV's size with the recorded one and cut off the rest.
+
+        Only sizes are compared: the CSV is never read, however large.
+        """
+        # 1. No CSV: nothing to restore.
+        if not os.path.exists(self.output_path):
+            return
+        size = os.path.getsize(self.output_path)
+
+        # 2. No record for this CSV (written before #163): keep it as is.
+        if state is None:
+            Logger.warning(
+                f"{self.output_path} has no recorded state; keeping it as is"
+            )
+            return
+
+        # 3. Same size as recorded: complete, nothing to do (the usual case).
+        if size == state.size:
+            return
+
+        # 4. Smaller than recorded: the run stopped after recording a header
+        #    rewrite but before it replaced the CSV, or rows were removed
+        #    outside the parser. Either way what is there is whole rows; keep it.
+        if size < state.size:
+            Logger.warning(
+                f"{self.output_path} is {size} bytes, smaller than the recorded "
+                f"{state.size}; keeping it as is"
+            )
+            return
+
+        # 5. Larger: the bytes past the recorded size are a dump's rows that
+        #    were never recorded. Every step that changes the CSV is recorded,
+        #    so the recorded size is the end of a whole row: cut there.
+        Logger.warning(
+            f"{self.output_path} has rows no record covers "
+            f"({size} bytes, recorded {state.size}); cutting it back"
+        )
+        self._cut_to_size(state.size)
+
+    def _cut_to_size(self, size: int) -> None:
+        """Truncate the CSV to ``size`` bytes; 0 removes it."""
+        if size == 0:
+            if os.path.exists(self.output_path):
+                os.remove(self.output_path)
+            self._header_written = False
+            self._existing_columns = []
+            return
+        os.truncate(self.output_path, size)
 
     def _get_temp_path(self) -> str:
         """Return the sibling temp file path used during column rewrites."""
@@ -252,6 +350,12 @@ class CSVOutputWriter(BaseOutputWriter):
                     writer.writerow(header + new_columns)
                     for row in reader:
                         writer.writerow(row + [self.EMPTY_STRING] * len(new_columns))
+            # Record the new size before it takes effect (see HeaderRewrite).
+            if self._record_header_rewrite is not None:
+                self._record_header_rewrite(
+                    new_columns,
+                    OutputState(path=self.output_path, size=os.path.getsize(temp_path)),
+                )
             os.replace(temp_path, self.output_path)
             temp_path = ""  # ownership transferred; nothing left to clean
         finally:

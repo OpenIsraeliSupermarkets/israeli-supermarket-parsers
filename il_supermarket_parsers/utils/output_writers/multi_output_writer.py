@@ -1,9 +1,10 @@
 import asyncio
-from typing import List
+from typing import Callable, List, Optional
 
 from .base_output_writer import BaseOutputWriter
 from ..types import FileCompleteMessage
 from ..loading_utils import DumpFile
+from ..status.parser_status_contract import OutputState
 
 
 class MultiOutputWriter(BaseOutputWriter):
@@ -35,6 +36,23 @@ class MultiOutputWriter(BaseOutputWriter):
 
     async def close(self) -> None:
         await asyncio.gather(*(w.close() for w in self._writers))
+
+    def output_state(self) -> Optional[OutputState]:
+        """The state of the one child with a local file (the CSV), if any.
+
+        Output kinds are unique (see __init__), so there is at most one.
+        """
+        states = [w.output_state() for w in self._writers]
+        return next((state for state in states if state is not None), None)
+
+    async def restore_output(self, recorded: Optional[OutputState]) -> None:
+        await asyncio.gather(*(w.restore_output(recorded) for w in self._writers))
+
+    def record_header_rewrites_with(
+        self, record: Callable[[List[str], OutputState], None]
+    ) -> None:
+        for writer in self._writers:
+            writer.record_header_rewrites_with(record)
 
     def exists(self) -> bool:
         return any(w.exists() for w in self._writers)

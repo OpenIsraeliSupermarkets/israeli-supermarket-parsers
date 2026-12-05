@@ -1,6 +1,6 @@
 import traceback
 import xml.etree.ElementTree as ET
-from typing import Dict, List, Optional, Tuple
+from typing import AsyncIterator, Dict, List, Optional, Tuple
 
 
 from .parser_factory import ParserFactory
@@ -9,6 +9,7 @@ from .utils.data_loaders import BaseDataLoader
 from .utils.output_writers import BaseOutputWriter
 from .utils.status import ParserStatus
 from .utils.status.parser_status import dump_file_sha256
+from .utils.loading_utils import DumpFile
 from .utils.types import ExecutionLog, FileCompleteMessage
 from .utils.extraction_verification import (
     ExtractionVerification,
@@ -70,6 +71,18 @@ class RawParsingPipeline:
 
         await self.output_writer.initialize()
 
+        # A previous run may have stopped mid-dump: rows appended to the CSV
+        # but the dump never recorded. Cut the CSV back to the size the status
+        # records; that dump is not recorded as parsed, so it is parsed again.
+        await self.output_writer.restore_output(
+            self.parser_status.recorded_output_state()
+        )
+
+        # A header rewrite changes the CSV's size too, so it is recorded.
+        self.output_writer.record_header_rewrites_with(
+            self.parser_status.register_header_rewrite
+        )
+
         Logger.info("Starting streaming file processing")
 
         files_to_process: List[str] = []
@@ -79,12 +92,11 @@ class RawParsingPipeline:
             enabled_file_types=enabled_file_types,
             enabled_scraper=enabled_scraper,
             outputs=[writer.OUTPUT_NAME for writer in self.output_writer.writers],
+            output_state=self.output_writer.output_state(),
         )
 
-        async for file in self.data_loader.load(
-            limit=limit,
-            enabled_scraper=[enabled_scraper],
-            files_types=[enabled_file_types],
+        async for file in self._dumps_in_order(
+            limit, enabled_scraper, enabled_file_types
         ):
             Logger.debug(f"Processing file {file.file_name}")
             content_sha256 = dump_file_sha256(file)
@@ -113,6 +125,10 @@ class RawParsingPipeline:
             except _PARSE_ERRORS as error:
                 Logger.error(f"Error processing file {file.file_name}: {error}")
                 execution_errors += 1
+                # Drop the rows buffered for this dump, so closing the writer
+                # does not write a failed dump's partial rows.
+                for writer in outputs:
+                    await writer.initialize_new_file(file)
                 self.parser_status.register_failed_file(
                     file, 0, error, traceback.format_exc()
                 )
@@ -125,7 +141,9 @@ class RawParsingPipeline:
             # 5. Check the rows against the XML (when verification is on).
             mismatch = self._verification_error(parser, file, rows)
 
-            # 6. Record the dump once, now that its writes are done.
+            # 6. Record the dump once, now that its writes are done, with the
+            #    CSV's state after them: the point a restart cuts back to.
+            output_state = self.output_writer.output_state()
             if not successful:
                 self.parser_status.register_failed_file(
                     file,
@@ -133,6 +151,7 @@ class RawParsingPipeline:
                     RuntimeError("no output took the file"),
                     "write to outputs",
                     failed_outputs=failed,
+                    output_state=output_state,
                 )
             elif mismatch:
                 self.parser_status.register_failed_file(
@@ -140,6 +159,7 @@ class RawParsingPipeline:
                     row_count,
                     mismatch,
                     f"extraction verification ({type(mismatch).__name__})",
+                    output_state=output_state,
                 )
             else:
                 self.parser_status.register_processed_file(
@@ -148,6 +168,7 @@ class RawParsingPipeline:
                     content_sha256,
                     successful_outputs=successful,
                     failed_outputs=failed,
+                    output_state=output_state,
                 )
             if failed or mismatch:
                 execution_errors += 1
@@ -159,6 +180,44 @@ class RawParsingPipeline:
             output_path=self.output_writer.get_path(),
             total_files=len(files_to_process),
         )
+
+    async def _dumps_in_order(
+        self, limit: Optional[int], enabled_scraper: str, enabled_file_types: str
+    ) -> AsyncIterator[DumpFile]:
+        """The loader's dumps, with the one the previous run left unfinished
+        first, so the CSV continues from the dump it was cut back to.
+
+        When that dump is gone (deleted, or a queue lost it on the crash),
+        record it as failed and go on with the others.
+        """
+        dumps = self.data_loader.load(
+            limit=limit,
+            enabled_scraper=[enabled_scraper],
+            files_types=[enabled_file_types],
+        )
+        interrupted = self.parser_status.interrupted_dump()
+
+        # No dump was left unfinished: the loader's order as is.
+        if interrupted is None:
+            async for dump in dumps:
+                yield dump
+            return
+
+        # A queue doesn't keep its dumps: the interrupted one can't come back.
+        if not self.data_loader.KEEPS_DUMPS:
+            self.parser_status.register_interrupted_dump_missing(interrupted)
+            async for dump in dumps:
+                yield dump
+            return
+
+        # A folder is listed in full anyway; pull the interrupted dump forward.
+        found = [dump async for dump in dumps]
+        first = [d for d in found if d.file_name == interrupted.file_name]
+        if not first:
+            Logger.error(f"Interrupted dump {interrupted.file_name} is missing")
+            self.parser_status.register_interrupted_dump_missing(interrupted)
+        for dump in first + [d for d in found if d not in first]:
+            yield dump
 
     def _outputs_missing(
         self, file_name: str, content_sha256: Optional[str]

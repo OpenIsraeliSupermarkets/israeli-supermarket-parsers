@@ -18,6 +18,23 @@ def _omitted_when_empty():
     return Field(None, exclude_if=lambda value: not value)
 
 
+# -- Output state (#163) --
+
+
+class OutputState(BaseModel):
+    """The job's CSV size after a recorded step (#163).
+
+    A parse job writes at most one CSV (other outputs keep no local file). The
+    parser records its size after every step that changes it: a dump's rows
+    appended, or the header rewritten for a new column. At the next start,
+    the bytes past the latest recorded size came from a step that was never
+    recorded, and are cut off without reading the file.
+    """
+
+    path: str
+    size: int = 0  # bytes; 0 means the file did not exist
+
+
 # -- Global status events --
 class StartedParsingStatus(BaseModel):
     """Status event recorded when a parsing run begins."""
@@ -29,6 +46,8 @@ class StartedParsingStatus(BaseModel):
     files_types: str
     task_id: str
     outputs: Optional[List[str]] = _omitted_when_empty()  # the configured outputs
+    # The CSV as found at start, after any cut-back (#163).
+    output_state: Optional[OutputState] = _omitted_when_empty()
 
 
 class CompletedParsingStatus(BaseModel):
@@ -59,6 +78,8 @@ class ProcessedFileStatus(BaseModel):
     task_id: str
     successful_outputs: Optional[List[str]] = _omitted_when_empty()  # got the rows
     failed_outputs: Optional[Dict[str, str]] = _omitted_when_empty()  # output -> error
+    # The CSV right after this dump's write (#163).
+    output_state: Optional[OutputState] = _omitted_when_empty()
 
 
 class RegisteredFileToProcessStatus(BaseModel):
@@ -96,6 +117,8 @@ class FailedFileStatus(BaseModel):
     row_count: int = 0
     task_id: str
     failed_outputs: Optional[Dict[str, str]] = _omitted_when_empty()  # output -> error
+    # The CSV right after this dump's write (#163).
+    output_state: Optional[OutputState] = _omitted_when_empty()
 
 
 # -- Parsed-file registry --
@@ -119,6 +142,23 @@ class ParsedFile(BaseModel):
     task_id: str
     system_timestamp: datetime
     failed_outputs: Optional[List[str]] = _omitted_when_empty()  # did not get it
+    # The CSV right after this dump's write (#163).
+    output_state: Optional[OutputState] = _omitted_when_empty()
+
+
+class HeaderRewrite(BaseModel):
+    """The CSV header was rewritten to add a dump's new columns (#163).
+
+    Recorded before the rewritten file replaces the old one: a stop between
+    the two leaves the CSV smaller than recorded, which is kept as is, and
+    never larger, which would be cut mid-row. Kept apart from ``events``,
+    which holds one lifecycle per dump.
+    """
+
+    system_timestamp: datetime
+    new_columns: List[str]
+    output_state: OutputState
+    task_id: str
 
 
 class AlreadyParsedFile(BaseModel):

@@ -24,12 +24,25 @@ from .parser_status_contract import (
     AlreadyParsedFile,
     CompletedParsingStatus,
     FailedFileStatus,
+    HeaderRewrite,
+    OutputState,
     ParsedFile,
     ProcessedFileStatus,
     SkippedFileStatus,
     StartedParsingStatus,
     RegisteredFileToProcessStatus,
 )
+
+
+# Each status document's contract model, by its "status" field.
+_MODEL_BY_STATUS = {
+    "started": StartedParsingStatus,
+    "completed": CompletedParsingStatus,
+    "registered": RegisteredFileToProcessStatus,
+    "skipped": SkippedFileStatus,
+    "processed": ProcessedFileStatus,
+    "failed": FailedFileStatus,
+}
 
 
 def _now() -> datetime:
@@ -76,6 +89,7 @@ class ParserStatus:
     FAILED = "failed"
     COMPLETED = "completed"
     PARSED_FILES = "parsed_files"
+    HEADER_REWRITES = "header_rewrites"
     ALREADY_PARSED = "already_parsed"
 
     def __init__(self, status_database: AbstractDataBase) -> None:
@@ -134,6 +148,7 @@ class ParserStatus:
         row_count: Optional[int],
         content_sha256: Optional[str],
         failed_outputs: Optional[List[str]] = None,
+        output_state: Optional[OutputState] = None,
     ) -> None:
         """Append the file to the durable parsed-file registry."""
         row = ParsedFile(
@@ -142,6 +157,7 @@ class ParserStatus:
             content_sha256=content_sha256,
             task_id=self.task_id,
             failed_outputs=failed_outputs,
+            output_state=output_state,
             **self._dumpfile_to_event_fields(dump_file),
         )
         self.database.insert_document(self.PARSED_FILES, row.dict())
@@ -207,14 +223,104 @@ class ParserStatus:
             if doc.get("file_name")
         }
 
+    # -- output state (#163) ------------------------------------------------
+
+    def _load(self, collection: str) -> list:
+        """A status collection's documents, each loaded into its contract model:
+        by its "status" field, or by the collection for one without it."""
+        model_without_status = {
+            self.PARSED_FILES: ParsedFile,
+            self.HEADER_REWRITES: HeaderRewrite,
+        }
+        return [
+            (
+                _MODEL_BY_STATUS[doc["status"]](**doc)
+                if "status" in doc
+                else model_without_status[collection](**doc)
+            )
+            for doc in self.database.list_documents(collection)
+        ]
+
+    def recorded_output_state(self) -> Optional[OutputState]:
+        """The latest recorded state of the job's CSV, or None if there is none.
+
+        Every record is written only after its step is done (the CSV found at
+        start, a dump's rows appended, a failed check that kept its rows), or
+        just before a header rewrite takes effect. So the latest one says how
+        far the CSV is known to be complete. Collections are listed in step
+        order, so a timestamp tie goes to the later step.
+        """
+        records = [
+            record
+            for collection in (
+                "global_status",
+                self.HEADER_REWRITES,
+                "events",
+                self.PARSED_FILES,
+            )
+            for record in self._load(collection)
+            if getattr(record, "output_state", None)
+        ]
+        if not records:
+            return None
+        latest = sorted(records, key=lambda record: record.system_timestamp)[-1]
+        return latest.output_state
+
+    def register_header_rewrite(
+        self, new_columns: List[str], output_state: OutputState
+    ) -> None:
+        """Record the CSV's size once its header is rewritten for new columns.
+
+        Called with the rewritten copy's size, before it replaces the CSV.
+        """
+        record = HeaderRewrite(
+            system_timestamp=_now(),
+            new_columns=new_columns,
+            output_state=output_state,
+            task_id=self.task_id,
+        )
+        self.database.insert_document(self.HEADER_REWRITES, record.dict())
+
+    def interrupted_dump(self) -> Optional[RegisteredFileToProcessStatus]:
+        """The dump a previous run started but never finished, or None.
+
+        Each dump gets "registered" before it is parsed and a result
+        ("processed" or "failed") after its write, one dump at a time. So the
+        last "registered" with no result after it is the interrupted dump.
+        """
+        interrupted = None
+        for event in self._load("events"):
+            if isinstance(event, RegisteredFileToProcessStatus):
+                interrupted = event
+            elif interrupted and event.file_name == interrupted.file_name:
+                interrupted = None
+        return interrupted
+
+    def register_interrupted_dump_missing(
+        self, interrupted: RegisteredFileToProcessStatus
+    ) -> None:
+        """Record that the interrupted dump is gone, so it can't be finished."""
+        event = FailedFileStatus(
+            system_timestamp=_now(),
+            file_name=interrupted.file_name,
+            store_folder=interrupted.store_folder,
+            file_type=interrupted.file_type,
+            error="the interrupted dump is missing, so its rows can't be written",
+            trace="resume interrupted dump",
+            task_id=self.task_id,
+        )
+        self.database.insert_document("events", event.dict())
+
     def on_parsing_start(
         self,
         limit: Optional[int],
         enabled_file_types: Optional[List[str]],
         enabled_scraper: Optional[str],
         outputs: Optional[List[str]] = None,
+        output_state: Optional[OutputState] = None,
     ) -> None:
-        """Record that a parsing run has started, with its configured outputs."""
+        """Record that a parsing run has started: its outputs, and the CSV as
+        found after any cut-back."""
         event = StartedParsingStatus(
             system_timestamp=_now(),
             limit=limit,
@@ -222,6 +328,7 @@ class ParserStatus:
             files_types=enabled_file_types,
             task_id=self.task_id,
             outputs=outputs,
+            output_state=output_state,
         )
         self.database.insert_document("global_status", event.dict())
 
@@ -257,11 +364,13 @@ class ParserStatus:
         content_sha256: Optional[str] = None,
         successful_outputs: Optional[List[str]] = None,
         failed_outputs: Optional[Dict[str, str]] = None,
+        output_state: Optional[OutputState] = None,
     ) -> None:
         """Record that a file was parsed and written to its outputs.
 
         Call it after the writes. ``failed_outputs`` names the outputs whose
-        write failed; they get it next run.
+        write failed; they get it next run. ``output_state`` is the CSV right
+        after the write (#163).
         """
         event = ProcessedFileStatus(
             system_timestamp=_now(),
@@ -269,11 +378,16 @@ class ParserStatus:
             task_id=self.task_id,
             successful_outputs=successful_outputs,
             failed_outputs=failed_outputs,
+            output_state=output_state,
             **self._dumpfile_to_event_fields(dump_file),
         )
         self.database.insert_document("events", event.dict())
         self._record_parsed_file(
-            dump_file, row_count, content_sha256, list(failed_outputs or {})
+            dump_file,
+            row_count,
+            content_sha256,
+            list(failed_outputs or {}),
+            output_state,
         )
 
         fields = self._dumpfile_to_execution_log_fields(dump_file)
@@ -289,8 +403,13 @@ class ParserStatus:
         error: Exception,
         trace: str,
         failed_outputs: Optional[Dict[str, str]] = None,
+        output_state: Optional[OutputState] = None,
     ) -> None:
-        """Record that a file failed (parse, check, or every output's write)."""
+        """Record that a file failed (parse, check, or every output's write).
+
+        ``output_state`` is the CSV after the failed step: unchanged when
+        nothing was written, or with the rows a failed check kept (#163).
+        """
         event = FailedFileStatus(
             system_timestamp=_now(),
             row_count=row_count,
@@ -298,6 +417,7 @@ class ParserStatus:
             trace=trace,
             task_id=self.task_id,
             failed_outputs=failed_outputs,
+            output_state=output_state,
             **self._dumpfile_to_event_fields(dump_file),
         )
         self.database.insert_document("events", event.dict())
