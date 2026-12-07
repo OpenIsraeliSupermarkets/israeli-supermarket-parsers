@@ -206,15 +206,13 @@ def _write_promo_file(path, target_bytes):
     return rows
 
 
-def test_large_file_memory_stays_flat(tmp_path):
-    """A 200 MB file is searched and iterated in well under 300 MB of memory.
-
-    The full tree needs about 4.7x the file size (~940 MB here). This is the
-    #174 case: a 564 MB Stop Market promo file that hung prod.
-    """
-    path = tmp_path / "big.xml"
-    rows = _write_promo_file(path, 200_000_000)
-    env = {**os.environ, "PYTHONPATH": os.getcwd()}
+def _peak_rss_mb(path, rows):
+    """Peak RSS (MB) of a fresh process that searches and iterates ``path``."""
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.getcwd(),
+        "PARSER_STREAMING_MIN_BYTES": "1",
+    }
     result = subprocess.run(
         [sys.executable, "-c", _MEMORY_SCRIPT, str(path), str(rows)],
         capture_output=True,
@@ -222,5 +220,21 @@ def test_large_file_memory_stays_flat(tmp_path):
         check=True,
         env=env,
     )
-    peak_kb = int(result.stdout.strip().splitlines()[-1])
-    assert peak_kb < 300 * 1024, f"peak RSS {peak_kb / 1024:.0f} MB"
+    return int(result.stdout.strip().splitlines()[-1]) / 1024
+
+
+def test_large_file_memory_stays_flat(tmp_path):
+    """Streaming a 200 MB file costs < 100 MB more than streaming a 1 MB file.
+
+    Measured against a small file in the same environment, so the cost of the
+    imports (which differs between machines) cancels out. The full tree needs
+    about 4.7x the file size (~940 MB here). This is the #174 case: a 564 MB
+    Stop Market promo file that hung prod.
+    """
+    small = tmp_path / "small.xml"
+    big = tmp_path / "big.xml"
+    small_peak = _peak_rss_mb(small, _write_promo_file(small, 1_000_000))
+    big_peak = _peak_rss_mb(big, _write_promo_file(big, 200_000_000))
+    assert (
+        big_peak - small_peak < 100
+    ), f"200 MB file peak {big_peak:.0f} MB vs 1 MB file {small_peak:.0f} MB"
