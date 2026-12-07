@@ -4,6 +4,7 @@ import os
 from il_supermarket_parsers.utils import (
     build_value,
     get_root,
+    get_root_and_search,
     get_root_from_content,
     search_root,
 )
@@ -82,22 +83,28 @@ class BaseXMLParser(XmlBaseConverter, ABC):
         keep_document = kwarg.pop("keep_document", False)
         self._kept_document = None
         self._kept_source = None
-        # Determine if we're using file system or in-memory content
-        if file_content is not None:
-            # Queue-based file (in-memory)
-            document = get_root_from_content(file_content)
-            list_key = self.list_key if self.list_key else None
-            found_folder = found_store if isinstance(found_store, str) else "queue"
-        else:
-            # File system based
-            document = get_root(os.path.join(found_store, file_name))
-            list_key = self.list_key
+        if file_content is None and not keep_document:
+            # File system based, streamed: memory stays flat for any file size (#174).
             found_folder = found_store
-        root, root_store = search_root(document, list_key, self.roots)
-        if keep_document:
-            self._kept_document = document
-            self._kept_source = os.path.join(found_folder, file_name)
-        del document
+            root, root_store = get_root_and_search(
+                os.path.join(found_store, file_name), self.list_key, self.roots
+            )
+        else:
+            # Queue-based (in-memory) content, or verification that needs the
+            # whole document kept: build the full tree.
+            if file_content is not None:
+                document = get_root_from_content(file_content)
+                list_key = self.list_key if self.list_key else None
+                found_folder = found_store if isinstance(found_store, str) else "queue"
+            else:
+                document = get_root(os.path.join(found_store, file_name))
+                list_key = self.list_key
+                found_folder = found_store
+            root, root_store = search_root(document, list_key, self.roots)
+            if keep_document:
+                self._kept_document = document
+                self._kept_source = os.path.join(found_folder, file_name)
+            del document
 
         async for row in self._parse(
             root,

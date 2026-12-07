@@ -1,4 +1,5 @@
 import io
+import os
 from collections import Counter
 from typing import Optional, Union
 import xml.etree.ElementTree as ET
@@ -309,9 +310,178 @@ def get_root(file):
     return tree.getroot()
 
 
+def get_root_tag(file):
+    """Tag of the document's root element, read without parsing the whole file."""
+    try:
+        handle, events = _iterparse_file(file)
+        with handle:
+            for _, elem in events:
+                return elem.tag
+    except ET.ParseError:
+        pass
+    return get_root(file).tag
+
+
 def get_root_and_search(file, key_to_find, attributes_to_collect):
-    """get the root and search for the key"""
+    """Find ``key_to_find`` in an XML file and collect header fields.
+
+    Returns ``(list root or None, {header: text})``, the same result as
+    ``search_root(get_root(file), ...)``.
+
+    Files of ``PARSER_STREAMING_MIN_BYTES`` (default 50 MB) or more are
+    streamed (see :class:`StreamedXmlList`), so memory stays flat however big
+    the file is (#174). The full tree needs about 5x the file size, so a
+    564 MB promo file needed ~2.6 GB. Streaming reads the file twice, so it is
+    slower; smaller files (almost all of them) keep the faster full-tree
+    path. Files that need recovery or re-encoding also take the full-tree
+    path.
+    """
+    if os.path.getsize(file) >= streaming_min_bytes():
+        try:
+            return stream_root_and_search(file, key_to_find, attributes_to_collect)
+        except ET.ParseError:
+            pass
     return search_root(get_root(file), key_to_find, attributes_to_collect)
+
+
+DEFAULT_STREAMING_MIN_BYTES = 50_000_000
+
+
+def streaming_min_bytes():
+    """File size from which XML is streamed (env PARSER_STREAMING_MIN_BYTES)."""
+    raw = os.environ.get("PARSER_STREAMING_MIN_BYTES", "").strip()
+    try:
+        return int(raw) if raw else DEFAULT_STREAMING_MIN_BYTES
+    except ValueError:
+        return DEFAULT_STREAMING_MIN_BYTES
+
+
+def _matches_key(tag, key_to_find):
+    """True when ``tag`` (namespace ignored) is the list key."""
+    return key_to_find is not None and (
+        strip_namespace(tag).lower() == key_to_find.lower()
+    )
+
+
+def _iterparse_file(file):
+    """Open ``file`` and stream ``start``/``end`` events; fail fast if compressed."""
+    handle = open(file, "rb")  # pylint: disable=consider-using-with
+    magic = handle.read(2)
+    if is_compressed_payload(magic):
+        handle.close()
+        raise_if_compressed(magic, source=file)
+    handle.seek(0)
+    return handle, ET.iterparse(handle, events=("start", "end"))
+
+
+def stream_root_and_search(file, key_to_find, attributes_to_collect):
+    """Streaming version of ``search_root(get_root(file), ...)``.
+
+    Pass 1 (this function) reads the whole file once, keeping only a few
+    elements in memory, and records:
+      * the header fields: leaf elements named in ``attributes_to_collect``
+        that are not inside a list-key element (last value wins), and
+      * how many list-key elements there are (the last one is the list, as
+        in :func:`search_root`) and how many children it has.
+    Pass 2 happens when the returned :class:`StreamedXmlList` is iterated.
+
+    Raises ``ET.ParseError`` for malformed XML, before anything is returned.
+    """
+    wanted_headers = {s.lower() for s in attributes_to_collect or []}
+    collected = {}
+    match_count = 0
+    last_match_children = 0
+
+    # Each stack frame: [element, has_children, inside_a_match].
+    stack = []
+    handle, events = _iterparse_file(file)
+    with handle:
+        for event, elem in events:
+            if event == "start":
+                inside = bool(stack) and stack[-1][2]
+                if stack:
+                    stack[-1][1] = True
+                    if stack[-1][2] == "match":
+                        last_match_children += 1
+                if not inside and _matches_key(elem.tag, key_to_find):
+                    match_count += 1
+                    last_match_children = 0
+                    stack.append([elem, False, "match"])
+                else:
+                    stack.append([elem, False, "inside" if inside else False])
+                continue
+
+            # "end": collect a header leaf, then free the element.
+            _, has_children, inside = stack.pop()
+            if (
+                stack
+                and not inside
+                and not has_children
+                and strip_namespace(elem.tag).lower() in wanted_headers
+            ):
+                collected[strip_namespace(elem.tag).lower()] = elem.text
+            if stack:
+                del stack[-1][0][-1]  # the ended element is its parent's last child
+
+    if match_count == 0:
+        return None, collected
+    return (
+        StreamedXmlList(file, key_to_find, match_count, last_match_children),
+        collected,
+    )
+
+
+class StreamedXmlList:
+    """The list-key element of a file, read lazily one child at a time.
+
+    Behaves like the element for what the converters use: ``iter()`` gives
+    its direct children in order (each one complete), ``len()`` gives their
+    count, and ``tag`` its tag. Every iteration re-reads the file and frees
+    each child once the caller moves on, so memory stays flat (#174).
+    """
+
+    def __init__(self, file, key_to_find, match_number, child_count):
+        self.file = file
+        self.key_to_find = key_to_find
+        self.match_number = match_number  # 1-based: which list-key element
+        self.child_count = child_count
+        self.tag = key_to_find
+
+    def __len__(self):
+        return self.child_count
+
+    def __iter__(self):
+        # Each stack frame: [element, role]. Roles: "match" = the list element,
+        # "row" = its direct children, "inside" = below a row, "skip" = another
+        # list-key element (and below it), "other" = anything else.
+        stack = []
+        matches_seen = 0
+        handle, events = _iterparse_file(self.file)
+        with handle:
+            for event, elem in events:
+                if event == "start":
+                    parent_role = stack[-1][1] if stack else "other"
+                    if parent_role == "match":
+                        role = "row"
+                    elif parent_role in ("row", "inside"):
+                        role = "inside"
+                    elif parent_role == "skip":
+                        role = "skip"
+                    elif _matches_key(elem.tag, self.key_to_find):
+                        matches_seen += 1
+                        role = "match" if matches_seen == self.match_number else "skip"
+                    else:
+                        role = "other"
+                    stack.append([elem, role])
+                    continue
+
+                _, role = stack.pop()
+                if role == "row":
+                    yield elem
+                if role == "match":
+                    return  # nothing after the list is needed
+                if role != "inside" and stack:
+                    del stack[-1][0][-1]  # free it: it is the parent's last child
 
 
 def search_root(document, key_to_find, attributes_to_collect):
