@@ -1,6 +1,8 @@
 import abc
 import multiprocessing
+import os
 import queue
+import signal
 import time
 from multiprocessing import Queue, current_process
 from tqdm import tqdm
@@ -8,7 +10,7 @@ from .logger import Logger
 
 
 def _run_job(job_and_kwargs):
-    """Module-level worker function for Pool — must be at module level to be picklable."""
+    """Run one job and return its result dict (used in-process and in workers)."""
     job_factory, kwargs = job_and_kwargs
     try:
         job_factory().job(**kwargs)
@@ -16,6 +18,46 @@ def _run_job(job_and_kwargs):
     except Exception as error:  # pylint: disable=broad-except
         Logger.error(f"{current_process().name}: Task failed with {error}")
         return {"status": False, "error": str(error)}
+
+
+def _run_job_in_worker(task_index, job_and_kwargs, result_queue):
+    """Worker process entry point: run one job, report the result by index.
+
+    If this process dies before it reports (OOM kill, segfault, os._exit),
+    nothing is put on the queue; the parent sees the dead process and fails
+    this one task (#175).
+    """
+    result_queue.put((task_index, _run_job(job_and_kwargs)))
+
+
+def _describe_task(kwargs):
+    """Short, log-friendly name of a task (chain and file type when known)."""
+    if isinstance(kwargs, dict) and "store_enum" in kwargs:
+        return f"{kwargs.get('store_enum')}/{kwargs.get('file_type')}"
+    return str(kwargs)[:200]
+
+
+def _describe_exit_code(exitcode):
+    """Turn a process exit code into a readable reason."""
+    if exitcode is not None and exitcode < 0:
+        try:
+            return f"killed by signal {signal.Signals(-exitcode).name}"
+        except ValueError:
+            return f"killed by signal {-exitcode}"
+    return f"exit code {exitcode}"
+
+
+def _task_timeout_from_env():
+    """Per-task timeout in seconds from PARSER_TASK_TIMEOUT_SECONDS (off when unset/0)."""
+    raw = os.environ.get("PARSER_TASK_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        Logger.warning(f"Ignoring invalid PARSER_TASK_TIMEOUT_SECONDS={raw!r}")
+        return None
+    return value if value > 0 else None
 
 
 def task(static_job, *arg, **kwarg):
@@ -26,15 +68,24 @@ def task(static_job, *arg, **kwarg):
 class MultiProcessor:
     """multi processing"""
 
-    def __init__(self, multiprocessing=6):  # pylint: disable=redefined-outer-name
+    def __init__(
+        self, multiprocessing=6, task_timeout_seconds=None
+    ):  # pylint: disable=redefined-outer-name
         self.multiprocessing = multiprocessing
+        # Per-task wall-clock limit; None = no limit (default).
+        self.task_timeout_seconds = (
+            task_timeout_seconds
+            if task_timeout_seconds is not None
+            else _task_timeout_from_env()
+        )
         self.processes = []
-        self._pool = None
+        self._running = {}
 
     def terminate(self):
-        """Terminate the worker pool if running."""
-        if self._pool is not None:
-            self._pool.terminate()
+        """Terminate all running worker processes."""
+        for process, _ in list(self._running.values()):
+            if process.is_alive():
+                process.terminate()
 
     @abc.abstractmethod
     def task_to_execute(self):
@@ -70,23 +121,12 @@ class MultiProcessor:
             pool_args = [(job_factory, kwargs) for kwargs in task_args_list]
 
             Logger.info(f"Total Processing... {size} tasks")
-            # Pool lifecycle is managed in try/finally (close/join) below.
-            self._pool = multiprocessing.Pool(  # pylint: disable=consider-using-with
-                processes=self.multiprocessing
-            )
-            try:
-                with tqdm(
-                    total=size,
-                    desc="Total Processing...",
-                    file=Logger.get_stream(),
-                ) as pbar:
-                    for result in self._pool.imap_unordered(_run_job, pool_args):
-                        results.append(result)
-                        pbar.update(1)
-            finally:
-                self._pool.close()
-                self._pool.join()
-                self._pool = None
+            with tqdm(
+                total=size,
+                desc="Total Processing...",
+                file=Logger.get_stream(),
+            ) as pbar:
+                results = self._run_in_processes(pool_args, pbar)
 
         else:
             internal_task = self.task_to_execute()
@@ -115,6 +155,102 @@ class MultiProcessor:
                     Logger.error(f"Failed task: {failed_task}")
 
         return self.post(results)
+
+    def _run_in_processes(self, pool_args, pbar):
+        """Run each task in its own process, at most ``self.multiprocessing`` at once.
+
+        One process per task means a process that dies without reporting
+        (OOM kill, segfault, os._exit) maps to exactly one task: that task is
+        recorded as failed and the other tasks keep running. multiprocessing.Pool
+        cannot do this: it silently replaces the dead worker and waits forever
+        for the lost task (#175).
+        """
+        # Step 1: shared state.
+        context = multiprocessing.get_context()
+        result_queue = context.Queue()
+        pending = list(enumerate(pool_args))
+        pending.reverse()  # pop() from the end keeps the original order
+        finished = {}
+        timed_out_tasks = set()
+        self._running = {}
+
+        def record(task_index, result):
+            if task_index not in finished:
+                finished[task_index] = result
+                pbar.update(1)
+
+        def drain(wait_seconds):
+            """Move every result waiting on the queue into ``finished``."""
+            deadline = time.monotonic() + wait_seconds
+            while True:
+                try:
+                    task_index, result = result_queue.get(
+                        timeout=max(0.0, deadline - time.monotonic())
+                    )
+                except queue.Empty:
+                    return
+                record(task_index, result)
+                deadline = time.monotonic()  # after the first, only take what is ready
+
+        try:
+            while pending or self._running:
+                # Step 2: start tasks until all worker slots are used.
+                while pending and len(self._running) < self.multiprocessing:
+                    task_index, job_and_kwargs = pending.pop()
+                    process = context.Process(
+                        target=_run_job_in_worker,
+                        args=(task_index, job_and_kwargs, result_queue),
+                        name=f"parser-task-{task_index}",
+                    )
+                    process.start()
+                    self._running[task_index] = (process, time.monotonic())
+
+                # Step 3: collect results that arrived.
+                drain(wait_seconds=0.5)
+
+                # Step 4: reap finished processes; fail the ones that died silently.
+                for task_index, (process, started) in list(self._running.items()):
+                    if (
+                        self.task_timeout_seconds is not None
+                        and task_index not in timed_out_tasks
+                        and process.is_alive()
+                        and time.monotonic() - started > self.task_timeout_seconds
+                    ):
+                        timed_out_tasks.add(task_index)
+                        process.kill()
+                    if process.is_alive():
+                        continue
+                    process.join()
+                    del self._running[task_index]
+                    if task_index not in finished:
+                        # The result may still be in the pipe: read it before
+                        # declaring the task lost.
+                        drain(wait_seconds=0.5)
+                    if task_index in finished:
+                        continue
+
+                    kwargs = pool_args[task_index][1]
+                    if task_index in timed_out_tasks:
+                        reason = (
+                            f"task timed out after {self.task_timeout_seconds:g}s "
+                            "(PARSER_TASK_TIMEOUT_SECONDS)"
+                        )
+                    else:
+                        reason = (
+                            "worker process died without reporting a result "
+                            f"({_describe_exit_code(process.exitcode)})"
+                        )
+                    Logger.error(f"Task {_describe_task(kwargs)} failed: {reason}")
+                    record(task_index, {"status": False, "error": reason})
+        finally:
+            # Step 5: never leave orphan workers behind.
+            self.terminate()
+            for process, _ in self._running.values():
+                process.join(timeout=5)
+            self._running = {}
+            result_queue.close()
+
+        return [finished[index] for index in sorted(finished)]
 
 
 class ProcessJob:
