@@ -3,7 +3,7 @@ from typing import AsyncIterator, Optional, Union
 
 from .base import XmlBaseConverter
 from ..utils import (
-    get_root,
+    get_root_tag,
     get_root_and_search,
     get_root_and_search_from_content,
     get_root_from_content,
@@ -60,7 +60,8 @@ class ConditionalXmlDataFrameConverter(XmlBaseConverter):
             root = get_root_from_content(file_content, file_path=path_hint)
         else:
             source_file = os.path.join(found_store, file_name)
-            root = get_root(source_file)
+            root_tag = get_root_tag(source_file)
+            return self.option_a if root_tag == self.root_value else self.option_b
         return self.option_a if root.tag == self.root_value else self.option_b
 
     async def convert(
@@ -106,8 +107,7 @@ class ConditionalXmlDataFrameConverter(XmlBaseConverter):
                     data, source_file, ignore_missing_columns
                 )
         else:
-            root = get_root(source_file)
-            if root.tag == self.root_value:
+            if get_root_tag(source_file) == self.root_value:
                 self.option_a.validate_succussful_extraction(
                     data, source_file, ignore_missing_columns
                 )
