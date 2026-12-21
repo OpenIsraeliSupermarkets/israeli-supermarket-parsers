@@ -124,7 +124,9 @@ class CSVOutputWriter(BaseOutputWriter):
                 self._existing_columns = await asyncio.to_thread(
                     self.get_existing_columns
                 )
-                self._header_written = True
+                # An empty or header-less CSV (e.g. left by a power cut) is
+                # treated as new, so the next write puts the header back.
+                self._header_written = bool(self._existing_columns)
                 Logger.debug(
                     f"Initialized CSV writer, found existing columns: {self._existing_columns}"
                 )
@@ -346,7 +348,9 @@ class CSVOutputWriter(BaseOutputWriter):
                 with open(self.output_path, "r", encoding="utf-8") as infile:
                     reader = csv.reader(infile)
                     writer = csv.writer(outfile)
-                    header = next(reader)
+                    header = next(reader, None)
+                    if header is None:
+                        raise ValueError(f"{self.output_path} has no header row")
                     writer.writerow(header + new_columns)
                     for row in reader:
                         writer.writerow(row + [self.EMPTY_STRING] * len(new_columns))
