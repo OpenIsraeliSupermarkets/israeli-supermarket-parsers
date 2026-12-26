@@ -92,3 +92,31 @@ The package parses XML price/promo/store data published by Israeli supermarket c
 ### Key External Dependency
 
 `il_supermarket_scarper` (note: different spelling from this package) provides `FileTypesFilters` (the file-type enum) and `ScraperFactory` (used in alignment tests). The `ParserFactory` enum must stay in sync with `ScraperFactory`.
+
+## Shared process
+
+Shared process, engineering standards and skills live in OpenIsraeliSupermarkets/root: see its CLAUDE.md, `process/factory.md` and `standards/engineering.md`.
+
+## CI checks
+
+Draft-first rule: open every PR as a draft. A draft is where the planned change is discussed with Sefi, and no CI runs on it. Mark the PR ready for review only after Sefi approves the plan; that starts the checks below. Run the local commands first, so CI only confirms what you already checked. Read CI results with `gh api` (check runs and job logs) and never re-run or restart a workflow without asking Sefi.
+
+There is no single script that runs all checks in this repo; run the commands below.
+
+- **Tests** (`test-suite.yml` / `build`, self-hosted `[self-hosted, ci]` in Israel): builds the `test` Docker stage and runs `pytest -vv -n 2`, which downloads live chain files through the scraper. Needs: Israeli network.
+  ```bash
+  docker build -t erlichsefi/israeli-supermarket-parsers:test --target test .
+  mkdir -p temp && docker run --rm -v ./temp:/usr/src/app/temp --name parsers-test-runner erlichsefi/israeli-supermarket-parsers:test
+  ```
+- **Lint** (`pylint.yml` / `build`, GitHub-hosted): pylint 3.3 with the repo `.pylintrc` over every `.py` file, in the `lint` Docker stage. The bare `pylint` command under Commands above uses other flags; trust this one.
+  ```bash
+  docker build --target lint -t erlichsefi/israeli-supermarket-parsers:lint .
+  docker run --rm erlichsefi/israeli-supermarket-parsers:lint
+  ```
+
+No local equivalent:
+- **CodeQL** (`codeql.yml`): GitHub's static security analysis of the Python code.
+- **Restricted authors** (`user-validation.yml`): fails the PR if a commit author is on the `IGNORE_USERS` secret list.
+- **Claude PR Assistant** (`claude.yml`): not a check; it only answers PR review comments that mention `@claude`.
+
+`cancel-closed-pr-runs.yml` cancels a PR's running checks when the PR is closed or turned back into a draft.

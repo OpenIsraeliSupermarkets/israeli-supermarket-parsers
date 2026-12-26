@@ -4,6 +4,8 @@ on:
   push:
     branches: [ "main" ]
   pull_request:
+    # Draft PRs skip CI; it runs once the PR is marked ready for review.
+    types: [opened, synchronize, reopened, ready_for_review]
     branches: [ "main" ]
   schedule:
     # 07:17 UTC = 10:17 IDT / 09:17 IST, after laibcatalog's ~08:00 IL
@@ -25,6 +27,7 @@ permissions:
 
 jobs:
   build:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on:
       - self-hosted
       - ci
@@ -87,12 +90,9 @@ jobs:
     # Always open an issue when pytest failed. Do not use failure() alone:
     # continue-on-error used to mark the pytest step successful, so the
     # build job stayed green and this job was skipped.
-    if: >
-      always()
-      && needs.build.result != 'cancelled'
-      && needs.build.outputs.pytest_failed == 'true'
-      && github.event_name != 'pull_request'
-      && github.event_name != 'push'
+    if: >-
+      ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+          && (always() && needs.build.result != 'cancelled' && needs.build.outputs.pytest_failed == 'true' && github.event_name != 'pull_request' && github.event_name != 'push') }}
     runs-on: ubuntu-24.04
     permissions:
       issues: write
